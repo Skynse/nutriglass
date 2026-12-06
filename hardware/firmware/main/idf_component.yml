@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=6.0"
+  # esp32-camera 2.2.0 is the first release with ESP-IDF 6.0 build support.
+  # Pinned exactly so CI and local builds resolve the same driver sources.
+  espressif/esp32-camera: "2.2.0"

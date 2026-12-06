@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ng-core",
+    "crates/ng-serial",
+    "crates/ng-net",
+    "crates/ng-python",
+    "crates/ng-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+
+[workspace.dependencies]
+ng-core = { path = "crates/ng-core" }
+ng-serial = { path = "crates/ng-serial" }
+ng-net = { path = "crates/ng-net" }
+ng-python = { path = "crates/ng-python" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+toml = "1"
+serialport = "4.7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+egui = "0.36"
+egui_plot = "0.37"
+egui-phosphor = "0.14"

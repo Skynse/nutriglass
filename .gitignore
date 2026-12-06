@@ -9,15 +9,26 @@ wheels/
 # Virtual environments
 .venv
 
-# Large data, models and outputs (keep out of git)
-data/
-runs/
-training/datasets/
-training/runs/
-training/weights/
-src/eater/models/
+# Large data, models and outputs (keep out of git). These directories moved under
+# research/ in the workspace refactor, so match them at any depth.
+**/training/datasets/
+**/training/runs/
+**/training/weights/
+**/data/
+**/runs/
+**/models/
 *.pt
 *.mp4
 *.mkv
 *.webm
 .ipynb_checkpoints/
+
+
+# Rust / ESP-IDF build outputs
+target/
+
+# Runtime state and downloaded models
+sessions/
+models/
+.cache/
+config/workspace.toml

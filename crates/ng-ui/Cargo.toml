@@ -1,0 +1,23 @@
+[package]
+name = "ng-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nutriglass"
+path = "src/main.rs"
+
+[dependencies]
+ng-core.workspace = true
+ng-serial.workspace = true
+ng-net.workspace = true
+ng-python.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+egui-phosphor.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

@@ -1,11 +1,8 @@
 [project]
-name = "eater"
+name = "eater-research"
 version = "0.1.0"
-description = "Add your description here"
+description = "Archived nutriglass research pipeline (YOLO + SAM 3)"
 readme = "README.md"
-authors = [
-    { name = "Austin", email = "prodbyskynse@gmail.com" }
-]
 requires-python = ">=3.13"
 dependencies = [
     "matplotlib>=3.11.2",

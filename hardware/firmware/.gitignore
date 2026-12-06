@@ -1,0 +1,10 @@
+# ESP-IDF build artefacts
+build/
+sdkconfig
+sdkconfig.old
+
+# Managed components (re-downloaded from the component registry)
+managed_components/
+
+# Component-manager download cache (used when ~/.cache is not writable)
+.component_cache/

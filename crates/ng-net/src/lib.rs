@@ -1,0 +1,465 @@
+//! A tiny HTTP client for the ESP32 device and the recording pollers.
+//!
+//! The device serves plain HTTP on the local network, so a blocking `TcpStream` client is enough
+//! and avoids a large async runtime. Frame and sensor polling run on their own threads.
+
+use ng_core::{
+    parse_event_line, parse_sensor_line, CapturedFrame, DeviceStatus, SensorEvent, SensorSample,
+    SessionWriter,
+};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetError {
+    #[error("http: {0}")]
+    Http(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("device returned {0}")]
+    Status(u16),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HttpResponse {
+    pub code: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+}
+
+/// How long a whole request may take before it is abandoned.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+/// Individual socket reads use a short timeout so a slow server is retried, not failed.
+const READ_SLICE: Duration = Duration::from_millis(250);
+
+/// Fetches `path` from `host:80`. `host` may be an IP or a hostname.
+///
+/// The device answers with `Connection: close`, so the body is framed by `Content-Length` when
+/// present and by EOF otherwise. A read that times out is *not* an error: the ESP32 sometimes
+/// needs a few seconds while its single HTTP task is busy with a camera capture, so reads are
+/// retried until [`REQUEST_DEADLINE`].
+pub fn http_get(host: &str, path: &str) -> Result<HttpResponse, NetError> {
+    http_get_port(host, 80, path)
+}
+
+fn http_get_port(host: &str, port: u16, path: &str) -> Result<HttpResponse, NetError> {
+    let host = host.trim().trim_start_matches("http://").trim_end_matches('/');
+    let host = host.split('/').next().unwrap_or(host);
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect_timeout(
+        &addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| NetError::Http(format!("cannot resolve {host}")))?,
+        Duration::from_secs(3),
+    )?;
+    stream.set_read_timeout(Some(READ_SLICE))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: nutriglass\r\n\r\n"
+    );
+    write_request(&mut stream, request.as_bytes())?;
+
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let raw = read_response(&mut stream, deadline)?;
+    parse_response(&raw)
+}
+
+fn write_request(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), NetError> {
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => return Err(NetError::Http("connection closed while writing".into())),
+            Ok(n) => data = &data[n..],
+            Err(e) if retryable(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+fn retryable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+/// Reads headers, then exactly `Content-Length` body bytes (or until EOF).
+fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, NetError> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    let mut body_len: Option<usize> = None;
+
+    loop {
+        if let Some(start) = header_end {
+            let have = raw.len().saturating_sub(start + 4);
+            if body_len.is_some_and(|len| have >= len) {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(NetError::Http("device did not finish the response in time".into()));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos);
+                    body_len = content_length(&raw[..pos]);
+                }
+            }
+            Err(e) if retryable(&e) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(raw)
+}
+
+fn content_length(head: &[u8]) -> Option<usize> {
+    String::from_utf8_lossy(head).lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_response(raw: &[u8]) -> Result<HttpResponse, NetError> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| NetError::Http("missing header terminator".into()))?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap_or_default();
+    let code: u16 = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let mut body = raw[split + 4..].to_vec();
+    if let Some(len) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        body.truncate(len);
+    }
+    if code != 200 {
+        return Err(NetError::Status(code));
+    }
+    Ok(HttpResponse { code, headers, body })
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceClient {
+    pub host: String,
+}
+
+impl DeviceClient {
+    pub fn new(host: impl Into<String>) -> Self {
+        Self { host: host.into() }
+    }
+
+    pub fn status(&self) -> Result<DeviceStatus, NetError> {
+        let r = http_get(&self.host, "/status")?;
+        Ok(serde_json::from_slice(&r.body)?)
+    }
+
+    pub fn capture(&self) -> Result<CapturedFrame, NetError> {
+        let r = http_get(&self.host, "/capture")?;
+        let device_ms = r.header("x-esp-ms").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let seq = r.header("x-seq").and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok(CapturedFrame { jpeg: r.body, device_ms, seq })
+    }
+
+    /// Fetches sensor samples newer than `since`. Returns the samples and the new high-water seq.
+    pub fn sensor_since(&self, since: u64) -> Result<(Vec<SensorSample>, u64), NetError> {
+        let r = http_get(&self.host, &format!("/sensor?since={since}"))?;
+        let text = String::from_utf8_lossy(&r.body);
+        let mut out = Vec::new();
+        let mut latest = since;
+        for line in text.lines() {
+            if let Some(mut s) = parse_sensor_line(line.trim()) {
+                s.host_ms = ng_core::now_ms();
+                latest = latest.max(s.seq);
+                out.push(s);
+            }
+        }
+        Ok((out, latest))
+    }
+
+    pub fn events_since(&self, since: u64) -> Result<(Vec<SensorEvent>, u64), NetError> {
+        let r = http_get(&self.host, &format!("/events?since={since}"))?;
+        let text = String::from_utf8_lossy(&r.body);
+        let mut out = Vec::new();
+        let mut latest = since;
+        for line in text.lines() {
+            if let Some(mut e) = parse_event_line(line.trim()) {
+                e.host_ms = ng_core::now_ms();
+                latest = latest.max(e.seq);
+                out.push(e);
+            }
+        }
+        Ok((out, latest))
+    }
+}
+
+/// Events delivered to the UI while a device session is running.
+#[derive(Debug)]
+pub enum DeviceEvent {
+    Status(DeviceStatus),
+    Frame(CapturedFrame),
+    Samples(Vec<SensorSample>),
+    Events(Vec<SensorEvent>),
+    Error(String),
+    Stopped,
+}
+
+pub struct PollHandle {
+    pub stop: Arc<AtomicBool>,
+    pub events: mpsc::Receiver<DeviceEvent>,
+    pub thread: JoinHandle<()>,
+    pub session_root: Option<std::path::PathBuf>,
+}
+
+impl PollHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Starts frame, sensor and status pollers. Recording is enabled when `writer` is supplied.
+pub fn start_polling(
+    host: String,
+    fps: f32,
+    sensor_hz: f32,
+    writer: Option<SessionWriter>,
+) -> PollHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let session_root = writer.as_ref().map(|w| w.root().to_path_buf());
+    let writer = Arc::new(Mutex::new(writer));
+    let stop2 = stop.clone();
+    let tx2 = tx.clone();
+    let host2 = host.clone();
+    let fps = fps.clamp(0.5, 30.0);
+    let sensor_hz = sensor_hz.clamp(1.0, 50.0);
+    let writer2 = writer.clone();
+    let thread = std::thread::spawn(move || {
+        let frame_tx = tx2.clone();
+        let frame_host = host2.clone();
+        let frame_stop = stop2.clone();
+        let frame_writer = writer2.clone();
+        let frame_thread = std::thread::spawn(move || {
+            let client = DeviceClient::new(frame_host);
+            let period = Duration::from_secs_f32(1.0 / fps);
+            let mut last_error = Instant::now() - Duration::from_secs(10);
+            let mut consecutive_errors = 0u32;
+            while !frame_stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                match client.capture() {
+                    Ok(frame) => {
+                        consecutive_errors = 0;
+                        if let Ok(mut guard) = frame_writer.lock()
+                            && let Some(w) = guard.as_mut() {
+                                let _ = w.append_frame(&frame, ng_core::now_ms());
+                            }
+                        let _ = frame_tx.send(DeviceEvent::Frame(frame));
+                    }
+                    Err(e) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if last_error.elapsed() > Duration::from_secs(3) {
+                            let _ = frame_tx.send(DeviceEvent::Error(format!("frame: {e}")));
+                            last_error = Instant::now();
+                        }
+                    }
+                }
+                let wait = period
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_millis(300 * u64::from(consecutive_errors.min(5))));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        });
+
+        let sensor_tx = tx2.clone();
+        let sensor_host = host2.clone();
+        let sensor_stop = stop2.clone();
+        let sensor_writer = writer2.clone();
+        let sensor_thread = std::thread::spawn(move || {
+            let client = DeviceClient::new(sensor_host);
+            let period = Duration::from_secs_f32(1.0 / sensor_hz);
+            let mut since = 0u64;
+            let mut event_since = 0u64;
+            let mut last_error = Instant::now() - Duration::from_secs(10);
+            let mut consecutive_errors = 0u32;
+            let mut next_events = Instant::now();
+            while !sensor_stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                match client.sensor_since(since) {
+                    Ok((samples, latest)) => {
+                        consecutive_errors = 0;
+                        since = latest.max(since);
+                        if !samples.is_empty() {
+                            if let Ok(mut guard) = sensor_writer.lock()
+                                && let Some(w) = guard.as_mut() {
+                                    for s in &samples {
+                                        let _ = w.append_sample(s);
+                                    }
+                                }
+                            let _ = sensor_tx.send(DeviceEvent::Samples(samples));
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if last_error.elapsed() > Duration::from_secs(3) {
+                            let _ = sensor_tx.send(DeviceEvent::Error(format!("sensor: {e}")));
+                            last_error = Instant::now();
+                        }
+                    }
+                }
+                // Events are rare; polling them at the sample rate only loads the device's
+                // single-threaded HTTP task.
+                if Instant::now() >= next_events {
+                    next_events = Instant::now() + Duration::from_secs(1);
+                    if let Ok((events, latest)) = client.events_since(event_since) {
+                        event_since = latest.max(event_since);
+                        if !events.is_empty() {
+                            if let Ok(mut guard) = sensor_writer.lock()
+                                && let Some(w) = guard.as_mut() {
+                                    for e in &events {
+                                        let _ = w.append_event(e);
+                                    }
+                                }
+                            let _ = sensor_tx.send(DeviceEvent::Events(events));
+                        }
+                    }
+                }
+                let wait = period
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_millis(300 * u64::from(consecutive_errors.min(5))));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        });
+
+        let status_tx = tx2.clone();
+        let status_host = host2.clone();
+        let status_stop = stop2.clone();
+        let status_thread = std::thread::spawn(move || {
+            let client = DeviceClient::new(status_host);
+            while !status_stop.load(Ordering::Relaxed) {
+                if let Ok(status) = client.status() {
+                    let _ = status_tx.send(DeviceEvent::Status(status));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+
+        let _ = frame_thread.join();
+        let _ = sensor_thread.join();
+        let _ = status_thread.join();
+        if let Ok(mut guard) = writer.lock()
+            && let Some(w) = guard.as_mut() {
+                let _ = w.finish();
+            }
+        let _ = tx.send(DeviceEvent::Stopped);
+    });
+
+    PollHandle { stop, events: rx, thread, session_root }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Serves one canned response after `delay`, then closes the connection.
+    fn serve_once(response: Vec<u8>, delay: Duration) -> (String, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut scratch = [0u8; 1024];
+                let _ = socket.read(&mut scratch);
+                std::thread::sleep(delay);
+                let _ = socket.write_all(&response);
+                let _ = socket.flush();
+            }
+        });
+        ("127.0.0.1".to_string(), port)
+    }
+
+    #[test]
+    fn reads_a_content_length_response() {
+        let body = b"{\"fw\":\"0.1.0\",\"proto\":1}";
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Seq: 7\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body);
+        let (host, port) = serve_once(response, Duration::ZERO);
+        let parsed = http_get_port(&host, port, "/status").expect("response");
+        assert_eq!(parsed.code, 200);
+        assert_eq!(parsed.body, body);
+        assert_eq!(parsed.header("X-Seq"), Some("7"));
+    }
+
+    #[test]
+    fn retries_reads_that_exceed_the_socket_timeout() {
+        // The old client failed with EAGAIN after 5 s; a 600 ms stall must simply be waited out.
+        let body = b"S,1,2,3.0\n";
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body);
+        let (host, port) = serve_once(response, Duration::from_millis(600));
+        let parsed = http_get_port(&host, port, "/sensor?since=0").expect("response after a slow read");
+        assert_eq!(parsed.body, body);
+    }
+
+    #[test]
+    fn reads_an_eof_framed_body() {
+        let (host, port) = serve_once(b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(), Duration::ZERO);
+        let parsed = http_get_port(&host, port, "/").expect("response");
+        assert_eq!(parsed.body, b"hello");
+    }
+
+    #[test]
+    fn reports_non_200_status() {
+        let (host, port) = serve_once(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nno".to_vec(),
+            Duration::ZERO,
+        );
+        match http_get_port(&host, port, "/capture") {
+            Err(NetError::Status(503)) => {}
+            other => panic!("expected a 503 status error, got {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,26 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "ng_state.c"
+        "ng_util.c"
+        "sensor.c"
+        "camera.c"
+        "wifi.c"
+        "provision.c"
+        "http.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_adc
+        esp_driver_usb_serial_jtag
+        esp_http_server
+        esp_timer
+        esp_wifi
+        nvs_flash
+    PRIV_REQUIRES
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_event
+        esp_netif
+        heap
+        log
+)
