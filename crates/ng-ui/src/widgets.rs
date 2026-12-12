@@ -1,10 +1,9 @@
 //! Small shared widgets: section headings, key/value tables, signal plots, status dots and the
 //! formatting helpers that keep panel code short.
 
-use crate::jobs::{Analysis, RunState};
 use crate::ui::theme::{self, Tokens};
 use egui::{Color32, FontId, RichText, Stroke, Ui};
-use egui_plot::{Legend, Line, MarkerShape, Plot, Points, Span};
+use egui_plot::{Legend, Line, MarkerShape, Plot, Points, Span, VLine};
 use serde_json::Value;
 use std::path::Path;
 
@@ -33,10 +32,6 @@ pub struct Markers {
 impl Markers {
     pub fn dots(name: impl Into<String>, color: Color32, points: Vec<[f64; 2]>, radius: f32) -> Self {
         Self { name: name.into(), color, points, radius, filled: true }
-    }
-
-    pub fn rings(name: impl Into<String>, color: Color32, points: Vec<[f64; 2]>, radius: f32) -> Self {
-        Self { name: name.into(), color, points, radius, filled: false }
     }
 }
 
@@ -88,29 +83,6 @@ where
     });
 }
 
-/// A key/value table built from a JSON object (analysis summaries).
-pub fn kv_object(ui: &mut Ui, id: &str, value: &Value) {
-    let Some(map) = value.as_object() else {
-        hint(ui, "No summary returned.");
-        return;
-    };
-    if map.is_empty() {
-        hint(ui, "No summary returned.");
-        return;
-    }
-    kv_table(ui, id, map.iter().map(|(key, value)| (pretty_key(key), json_value_string(value))));
-}
-
-/// A labelled row with a fixed label column, matching the sibling inspector.
-pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(label).color(t.text_dim)).truncate());
-        add(ui)
-    })
-    .inner
-}
-
 /// A small round status light. The tooltip explains the state.
 pub fn dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
@@ -155,62 +127,15 @@ pub fn selectable_line(ui: &mut Ui, text: impl Into<String>) {
     );
 }
 
-/// A KPI card: uppercase label, a large semibold value and a dim unit/sub-label.
-pub fn kpi_card(ui: &mut Ui, label: &str, value: &str, sub: &str) {
-    let t = Tokens::get(ui.ctx());
-    let width = ui.available_width();
-    egui::Frame::new()
-        .fill(t.panel)
-        .stroke(Stroke::new(1.0, t.card_border))
-        .corner_radius(t.radius)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(width.max(80.0));
-            ui.set_min_height(62.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(label.to_uppercase())
-                        .size(10.5)
-                        .color(t.text_faint)
-                        .font(theme::semibold(10.5)),
-                );
-                ui.label(RichText::new(value).font(theme::semibold(20.0)).color(t.text));
-                if !sub.is_empty() {
-                    ui.label(RichText::new(sub).size(10.5).color(t.text_dim));
-                }
-            });
-        });
+/// A vertical annotation line (operator markers, meal start/end).
+pub struct Rule {
+    pub x: f64,
+    pub label: String,
+    pub color: Color32,
 }
 
-/// Progress bar, error or completion line for a sidecar analysis.
-pub fn job_progress(ui: &mut Ui, job: &Analysis) {
-    let t = Tokens::get(ui.ctx());
-    match job.state {
-        RunState::Running => {
-            let text = if job.message.is_empty() {
-                format!("running… {:.0}s", job.elapsed_s())
-            } else {
-                format!("{} · {:.0}s", job.message, job.elapsed_s())
-            };
-            ui.add(
-                egui::ProgressBar::new((job.progress / 100.0).clamp(0.0, 1.0))
-                    .text(text)
-                    .desired_width(ui.available_width()),
-            );
-        }
-        RunState::Error => {
-            if let Some(error) = &job.error {
-                error_text(ui, error.clone());
-            }
-        }
-        RunState::Ok => {
-            ui.label(RichText::new(format!("done in {:.1}s", job.elapsed_s())).size(11.0).color(t.text_faint));
-        }
-        RunState::Idle => {}
-    }
-}
-
-/// Draws lines, optional point markers and shaded x-bands. Series are downsampled to <= 4000 points.
+/// Draws lines, optional point markers, shaded x-bands and vertical rules. Series are downsampled to
+/// <= 4000 points. Drag to pan, scroll with ctrl to zoom, double-click to reset.
 pub fn plot(
     ui: &mut Ui,
     id: &str,
@@ -218,15 +143,28 @@ pub fn plot(
     series: &[Series],
     markers: &[Markers],
     bands: &[Band],
+    rules: &[Rule],
 ) {
+    let t = Tokens::get(ui.ctx());
     let plot = Plot::new(id.to_string())
         .height(height)
         .show_background(false)
-        .show_grid(false)
-        .legend(Legend::default().position(egui_plot::Corner::LeftTop))
-        .x_axis_label("s")
+        .show_grid(true)
+        .grid_color(t.text_faint.gamma_multiply(0.45))
+        .grid_spacing(egui::Rangef::new(36.0, 240.0))
+        .y_axis_min_width(36.0)
+        .legend(Legend::default().position(egui_plot::Corner::RightTop).background_alpha(0.85))
+        .x_axis_label("time (s)")
         .allow_scroll(false);
     plot.show(ui, |plot_ui| {
+        for rule in rules {
+            plot_ui.vline(
+                VLine::new(rule.label.clone(), rule.x)
+                    .color(rule.color)
+                    .width(1.2)
+                    .style(egui_plot::LineStyle::dashed_loose()),
+            );
+        }
         for (index, band) in bands.iter().enumerate() {
             if band.end > band.start {
                 let name = if index == 0 { "chewing" } else { "" };
@@ -256,9 +194,113 @@ pub fn plot(
     });
 }
 
-/// Convenience wrapper for plots without point markers.
-pub fn plot_series(ui: &mut Ui, id: &str, height: f32, series: &[Series], bands: &[Band]) {
-    plot(ui, id, height, series, &[], bands);
+// --- layout primitives ------------------------------------------------------------------------
+
+/// A page tab in the top bar: plain text, with an accent underline when selected.
+pub fn page_tab(ui: &mut Ui, selected: bool, label: &str, bar_bottom: f32) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let text = if selected {
+        RichText::new(label).font(theme::semibold(13.0)).color(t.text)
+    } else {
+        RichText::new(label).size(13.0).color(t.text_dim)
+    };
+    let response = ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(0.0, 26.0)));
+    if selected {
+        let x = response.rect.x_range().shrink(4.0);
+        ui.painter().hline(x, bar_bottom - 1.0, Stroke::new(2.0, t.accent));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A captioned block inside a panel: caption, content, then a gap before the next block.
+pub fn section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    section_header(ui, title);
+    ui.add_space(2.0);
+    let inner = add(ui);
+    ui.add_space(14.0);
+    inner
+}
+
+/// A two-column form: dim labels on the left, controls on the right.
+pub fn form<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Grid::new(format!("form-{id}"))
+        .num_columns(2)
+        .spacing([12.0, 7.0])
+        .min_col_width(78.0)
+        .show(ui, add)
+        .inner
+}
+
+/// A dim form label.
+pub fn form_label(ui: &mut Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(text).color(t.text_dim));
+}
+
+/// A small caption above a monospace value, for live readouts and result figures.
+pub fn readout(ui: &mut Ui, label: &str, value: &str, color: Option<Color32>) {
+    let t = Tokens::get(ui.ctx());
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(RichText::new(label).size(10.5).color(t.text_faint));
+        ui.label(RichText::new(value).font(FontId::monospace(15.0)).color(color.unwrap_or(t.text)));
+    });
+}
+
+/// A row of readouts laid out in equal columns.
+pub fn readout_row(ui: &mut Ui, items: &[(&str, String, Option<Color32>)]) {
+    if items.is_empty() {
+        return;
+    }
+    ui.columns(items.len(), |cols| {
+        for (col, (label, value, color)) in cols.iter_mut().zip(items) {
+            readout(col, label, value, *color);
+        }
+    });
+}
+
+/// A full-width button for the one primary action of a panel.
+pub fn wide_button<'a>(
+    ui: &mut Ui,
+    enabled: bool,
+    content: impl egui::IntoAtoms<'a>,
+    fill: Color32,
+) -> egui::Response {
+    let width = ui.available_width();
+    ui.add_enabled(enabled, egui::Button::new(content).fill(fill).min_size(egui::vec2(width, 34.0)))
+}
+
+/// Seconds with one decimal, as minutes once past a minute: `42.5 s`, `8 min 18.2 s`.
+pub fn fmt_seconds(seconds: f64) -> String {
+    if !seconds.is_finite() {
+        return "—".to_string();
+    }
+    if seconds.abs() < 60.0 {
+        format!("{seconds:.1} s")
+    } else {
+        let minutes = (seconds / 60.0).floor();
+        format!("{minutes:.0} min {:.1} s", seconds - minutes * 60.0)
+    }
+}
+
+/// A thin horizontal rule in the separator colour.
+pub fn rule(ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.separator));
+}
+
+/// An image scaled to fit `max` while keeping its aspect ratio, centred horizontally.
+pub fn fitted_image(ui: &mut Ui, texture: &egui::TextureHandle, max: egui::Vec2) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let size = texture.size_vec2();
+    let scale = (max.x / size.x.max(1.0)).min(max.y / size.y.max(1.0));
+    let shown = size * scale;
+    ui.vertical_centered(|ui| {
+        ui.add(egui::Image::new(texture).fit_to_exact_size(shown).corner_radius(t.radius_sm))
+    })
+    .inner
 }
 
 /// Downsample by striding, preserving the last sample.
@@ -272,43 +314,6 @@ pub fn downsample(points: &[[f64; 2]], max: usize) -> Vec<[f64; 2]> {
         out.push(*last);
     }
     out
-}
-
-/// Extracts `[x, y]` pairs from a sidecar `series` object with parallel arrays.
-pub fn series_points(series: &Value, x_key: &str, y_key: &str) -> Vec<[f64; 2]> {
-    let Some(xs) = series.get(x_key).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let Some(ys) = series.get(y_key).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    xs.iter().zip(ys.iter()).filter_map(|(x, y)| Some([x.as_f64()?, y.as_f64()?])).collect()
-}
-
-/// Converts `runs: [{start, end}]` into shaded bands.
-pub fn bands_from_runs(result: &Value, color: Color32) -> Vec<Band> {
-    let Some(runs) = result.get("runs").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    runs.iter()
-        .filter_map(|run| {
-            Some(Band { start: run.get("start")?.as_f64()?, end: run.get("end")?.as_f64()?, color })
-        })
-        .collect()
-}
-
-/// A compact one-line rendering of a JSON summary, used for pipeline step captions.
-pub fn one_liner(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut parts: Vec<String> = map.iter().take(4).map(|(key, value)| format!("{key}={}", scalar(value))).collect();
-            if map.len() > 4 {
-                parts.push(format!("+{}", map.len() - 4));
-            }
-            parts.join("  ")
-        }
-        other => scalar(other),
-    }
 }
 
 /// Formats a whole JSON value compactly, truncating very long arrays/objects.
@@ -332,39 +337,6 @@ pub fn json_value_string(value: &Value) -> String {
                 parts.push(format!("+{} more", map.len() - 3));
             }
             format!("{{{}}}", parts.join(", "))
-        }
-    }
-}
-
-fn scalar(value: &Value) -> String {
-    match value {
-        Value::Number(number) => number.as_f64().map_or_else(|| number.to_string(), fmt_number),
-        other => json_value_string(other),
-    }
-}
-
-fn pretty_key(key: &str) -> String {
-    match key {
-        "bites_camera" => "Camera bites".to_string(),
-        "bites_fused" => "Fused bites".to_string(),
-        "confirmed" => "Confirmed".to_string(),
-        "rejected" => "Rejected".to_string(),
-        "agreement" => "Agreement".to_string(),
-        "camera_duration_s" => "Camera duration (s)".to_string(),
-        "fused_duration_s" => "Fused duration (s)".to_string(),
-        "chewing_around_bite" => "Chewing around bite".to_string(),
-        "frames_processed" => "Frames processed".to_string(),
-        "hands_seen" => "Hands seen".to_string(),
-        "food_frames" => "Food frames".to_string(),
-        "bites" => "Bites".to_string(),
-        "detections" => "Detections".to_string(),
-        _ => {
-            let spaced = key.replace('_', " ");
-            let mut chars = spaced.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => spaced,
-            }
         }
     }
 }
@@ -399,6 +371,12 @@ pub fn fmt_duration(seconds: f32) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+/// Formats seconds as a `HH:MM:SS` clock (recording timers).
+pub fn fmt_clock(seconds: f32) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{:02}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
 }
 
 /// Formats a device uptime given in milliseconds.

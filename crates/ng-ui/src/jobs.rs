@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How serious a console line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,14 +207,6 @@ impl Analysis {
         self.started = None;
     }
 
-    /// The result, but only if it belongs to the session the panel is showing.
-    pub fn result_for(&self, session_id: &str) -> Option<&Value> {
-        if self.session_id.as_deref() == Some(session_id) {
-            self.result.as_ref()
-        } else {
-            None
-        }
-    }
 }
 
 /// A command for the serial thread.
@@ -242,6 +234,8 @@ pub enum SerialEvent {
     WifiOk(WifiOk),
     Cleared,
     Progress(String),
+    /// The chosen port vanished and the board was found again under another name.
+    Moved { from: String, to: String },
     Error(String),
     Done,
 }
@@ -272,32 +266,59 @@ impl SerialWorker {
 }
 
 fn serial_loop(commands: &Receiver<SerialCmd>, events: &Sender<SerialEvent>) {
-    let mut provisioner: Option<Provisioner> = None;
-    while let Ok(command) = commands.recv() {
-        match command {
-            SerialCmd::RefreshPorts => {
-                let _ = events.send(SerialEvent::Ports(ng_serial::list_ports()));
+    // The port is opened per command and closed after it: a handle kept open goes dead when the
+    // board re-enumerates (every reset or flash), and an open handle also locks idf.py out.
+    let mut known: Vec<ng_serial::PortEntry> = Vec::new();
+    let mut last_serial: Option<String> = None;
+    let publish = |known: &mut Vec<ng_serial::PortEntry>, force: bool| {
+        let ports = ng_serial::list_ports();
+        let names = |list: &[ng_serial::PortEntry]| list.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        if force || names(&ports) != names(known) {
+            *known = ports.clone();
+            let _ = events.send(SerialEvent::Ports(ports));
+        }
+    };
+    loop {
+        let command = match commands.recv_timeout(Duration::from_secs(2)) {
+            Ok(command) => command,
+            // Hotplug: re-list every 2 s and publish only when the set of ports changed.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                publish(&mut known, false);
+                continue;
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        match command {
+            SerialCmd::RefreshPorts => publish(&mut known, true),
             SerialCmd::Run { port, action } => {
-                if let Err(error) = ensure_open(&mut provisioner, &port) {
-                    let _ = events.send(SerialEvent::Error(error));
-                } else if let Some(open) = provisioner.as_mut()
-                    && let Err(error) = run_action(open, action, events)
-                {
-                    let _ = events.send(SerialEvent::Error(error));
+                publish(&mut known, false);
+                let Some(target) = ng_serial::resolve_port(&known, &port, last_serial.as_deref()).cloned() else {
+                    let _ = events.send(SerialEvent::Error(format!(
+                        "{port} is gone and no ESP32 is attached; check the USB cable"
+                    )));
+                    let _ = events.send(SerialEvent::Done);
+                    continue;
+                };
+                if target.name != port {
+                    let _ = events.send(SerialEvent::Moved { from: port.clone(), to: target.name.clone() });
+                }
+                if target.espressif {
+                    last_serial = target.serial.clone();
+                }
+                match Provisioner::open(&target.name) {
+                    Ok(mut open) => {
+                        if let Err(error) = run_action(&mut open, action, events) {
+                            let _ = events.send(SerialEvent::Error(error));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = events.send(SerialEvent::Error(format!("cannot open {}: {error}", target.name)));
+                    }
                 }
                 let _ = events.send(SerialEvent::Done);
             }
         }
     }
-}
-
-fn ensure_open(slot: &mut Option<Provisioner>, port: &str) -> Result<(), String> {
-    if slot.as_ref().is_some_and(|open| open.port_name == port) {
-        return Ok(());
-    }
-    *slot = Some(Provisioner::open(port).map_err(|e| format!("cannot open {port}: {e}"))?);
-    Ok(())
 }
 
 fn run_action(open: &mut Provisioner, action: SerialAction, events: &Sender<SerialEvent>) -> Result<(), String> {
@@ -372,6 +393,8 @@ pub struct Jobs {
     pub behavior: Analysis,
     pub pipeline: Analysis,
     pending: BTreeMap<u64, JobKind>,
+    /// Bumped whenever an analysis finishes (ok or failed), so views can reload outputs from disk.
+    pub completed: u64,
     scan_rx: Option<Receiver<Result<Vec<SessionEntry>, String>>>,
 }
 
@@ -397,6 +420,7 @@ impl Jobs {
             behavior: Analysis::new(),
             pipeline: Analysis::new(),
             pending: BTreeMap::new(),
+            completed: 0,
             scan_rx: None,
         }
     }
@@ -615,6 +639,7 @@ impl Jobs {
                 } else {
                     0.0
                 };
+                self.completed += 1;
                 self.log(Level::Info, format!("{}: finished in {elapsed:.1}s", kind.label()));
             }
         }
@@ -631,6 +656,7 @@ impl Jobs {
         if let Some(analysis) = self.analysis_mut(kind) {
             analysis.fail(error.clone());
         }
+        self.completed += 1;
         self.log(Level::Error, format!("{}: {error}", kind.label()));
     }
 
@@ -719,7 +745,8 @@ fn scan_sessions() -> Result<Vec<SessionEntry>, String> {
             continue;
         };
         let preview = first_frame(&path);
-        sessions.push(SessionEntry { session: crate::app::SessionRef { path, manifest }, preview });
+        let analyzed = path.join("pipeline/metrics.json").exists() || path.join("pipeline/signal_summary.json").exists();
+        sessions.push(SessionEntry { session: crate::app::SessionRef { path, manifest }, preview, analyzed });
     }
     // Newest first: ids are timestamp based, and started_at breaks ties.
     sessions.sort_by(|a, b| {

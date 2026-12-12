@@ -45,14 +45,28 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// Individual socket reads use a short timeout so a slow server is retried, not failed.
 const READ_SLICE: Duration = Duration::from_millis(250);
 
-/// Fetches `path` from `host:80`. `host` may be an IP or a hostname.
+/// Fetches `path` from `host`, port 80 unless `host` carries one (`192.168.1.26:8080`). `host` may be
+/// an IP or a hostname.
 ///
 /// The device answers with `Connection: close`, so the body is framed by `Content-Length` when
 /// present and by EOF otherwise. A read that times out is *not* an error: the ESP32 sometimes
 /// needs a few seconds while its single HTTP task is busy with a camera capture, so reads are
 /// retried until [`REQUEST_DEADLINE`].
 pub fn http_get(host: &str, path: &str) -> Result<HttpResponse, NetError> {
-    http_get_port(host, 80, path)
+    let (host, port) = split_port(host);
+    http_get_port(host, port, path)
+}
+
+/// Splits an optional `:port` suffix off a host (IPv4 or hostname), defaulting to 80.
+fn split_port(host: &str) -> (&str, u16) {
+    let bare = host.trim().trim_start_matches("http://").trim_end_matches('/');
+    match bare.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') => match port.parse() {
+            Ok(port) => (name, port),
+            Err(_) => (host, 80),
+        },
+        _ => (host, 80),
+    }
 }
 
 fn http_get_port(host: &str, port: u16, path: &str) -> Result<HttpResponse, NetError> {
@@ -426,6 +440,8 @@ mod tests {
         let body = b"{\"fw\":\"0.1.0\",\"proto\":1}";
         let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Seq: 7\r\n\r\n", body.len()).into_bytes();
         response.extend_from_slice(body);
+        assert_eq!(split_port("192.168.1.26"), ("192.168.1.26", 80));
+        assert_eq!(split_port("localhost:8765"), ("localhost", 8765));
         let (host, port) = serve_once(response, Duration::ZERO);
         let parsed = http_get_port(&host, port, "/status").expect("response");
         assert_eq!(parsed.code, 200);

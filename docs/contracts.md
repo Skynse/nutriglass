@@ -6,7 +6,7 @@ Nothing in this file may change without updating every side.
 
 ## 1. HTTP API served by the ESP32
 
-Base URL `http://<device-ip>/`. Plain HTTP/1.1, `Connection: close` per request (the Rust
+Base URL `http://<device-ip>/` (the app also accepts `<host>:<port>`, for test servers). Plain HTTP/1.1, `Connection: close` per request (the Rust
 client in `ng-net` sends exactly that). All responses must be complete (no chunked encoding)
 and set `Content-Length`.
 
@@ -103,10 +103,20 @@ sensor.csv       header: host_ms,device_ms,seq,envelope,threshold,noise,chewing,
 events.csv       header: host_ms,device_ms,seq,event,value
 frames.csv       header: seq,device_ms,host_ms,file,bytes
 frames/          JPEGs named frame_<seq:06>_<device_ms>.jpg
+markers.csv      optional; header: host_ms,device_ms,t_s,label (operator markers)
 pipeline/        created by the app; all analysis outputs go here
 ```
 
 `device_ms` is the device clock and is the timeline used across sensor.csv and frames.csv.
+
+`session.json` carries the operator's `participant`, `condition` and `notes` (strings, possibly
+empty; older sessions without the first two read as empty). The app writes them at the start of a
+recording and may rewrite only these three keys afterwards, keeping every other key.
+
+`markers.csv` rows are placed by the operator while recording: `host_ms` is on the same clock as
+sensor.csv's `host_ms`, `device_ms` is the newest device sample seen at that moment (0 if none),
+`t_s` is seconds since the recording started, and `label` is CSV-quoted when it contains a comma or
+quote. On analysis timelines a marker sits at `(device_ms - first sensor device_ms) / 1000`.
 Python reads only the columns it needs and tolerates missing optional columns.
 
 ## 4. Sidecar JSON-lines protocol

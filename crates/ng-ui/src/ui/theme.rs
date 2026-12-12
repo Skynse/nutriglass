@@ -206,20 +206,6 @@ pub fn icon(glyph: &str) -> egui::RichText {
     egui::RichText::new(glyph).family(FontFamily::Name(ICONS.into()))
 }
 
-/// An icon followed by a label, for places that take a single piece of text (nav captions).
-pub fn icon_label(glyph: &str, label: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let format = |family: FontFamily| egui::TextFormat {
-        font_id: FontId::new(size, family),
-        color,
-        valign: egui::Align::Center,
-        ..Default::default()
-    };
-    job.append(glyph, 0.0, format(FontFamily::Name(ICONS.into())));
-    job.append(label, 7.0, format(FontFamily::Proportional));
-    job
-}
-
 /// Installs Inter (regular and semibold) and the Phosphor icon font.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();

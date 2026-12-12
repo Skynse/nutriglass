@@ -12,9 +12,9 @@ pub fn show(app: &mut NutriGlassApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let total = app.jobs.console.len();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Console").font(theme::semibold(15.0)).color(t.text));
+        widgets::section_header(ui, "Log");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Clear").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Clear").color(t.text_dim)).frame(false)).clicked() {
                 app.jobs.console.clear();
             }
             if ui.button((theme::icon(icons::COPY).size(12.0), "Copy all")).clicked() {

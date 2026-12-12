@@ -7,7 +7,7 @@ Interactive desktop workspace (Rust/egui) for analyzing meal-eating habits from 
 - Python backend does signal/vision/fusion/behavior analysis.
 
 **Status: all four layers are implemented and verified.** Backend 22 tests + ruff clean, Rust workspace
-builds/tests/clippy clean (11 tests), firmware builds from scratch for esp32s3 (0 warnings). The board
+builds/tests/clippy clean (15 tests), firmware builds from scratch for esp32s3 (0 warnings). The board
 at `/dev/ttyACM2` was exercised live: `/status`, `/capture`, `/sensor`, `/events` and the serial
 provisioning commands all answered correctly. What has *not* been done is a full meal recording on
 hardware with the final release binary plus a fresh flash of the final firmware image.
@@ -34,7 +34,7 @@ crates/ng-core/             domain types, session CSV/JSON, config, percent help
 crates/ng-serial/           USB-serial provisioning client
 crates/ng-net/              tiny HTTP client + pollers + recorder (+ examples/poll_check.rs)
 crates/ng-python/           Python sidecar supervisor (JSON lines) + integration test
-crates/ng-ui/               egui app: app shell, jobs, image cache, widgets, 9 panels
+crates/ng-ui/               egui app: app shell, jobs, saved-results loader, widgets, 4 pages
 backend/                    Python workspace backend (uv project)
   pyproject.toml
   src/eater/workspace/{__init__,sessions,signal,vision,fusion,behavior,server,demo}.py
@@ -86,9 +86,23 @@ tools/make_demo_session.py  writes a synthetic session for demos/tests
 - `ng-serial` — Espressif-first port listing, hello/scan/set/clear/status.
 - `ng-python` — spawns `uv run --project backend python -m eater.workspace --stdio`, correlates ids,
   forwards progress/log/exit.
-- `ng-ui` — sim2tudio-style near-black studio theme (Inter + Phosphor, mint accent, cards, dark/light),
-  titlebar, nav rail, status bar, and the nine contract panels. Recording writes real sessions through
-  `SessionWriter` + `start_polling`. All I/O on worker threads; failures surface in the Console.
+- `ng-ui` — four pages, in workflow order:
+  - **Record**: device link, participant/condition/notes, the record button and timer, operator
+    markers (`markers.csv`), and the live camera, jaw signal (fixed 60 s window) and device readouts.
+    Fits one screen with no scrolling.
+  - **Sessions**: a filterable session list (participant, condition, analyzed/raw), one Analyze
+    button (full pipeline), and views Overview / Jaw signal / Vision / Fusion / Behavior. The views
+    draw only the saved outputs in `sessions/<id>/pipeline/` (`results.rs`), so what is shown is
+    what is on disk. Stage parameters start from the values the saved results used; each stage can
+    be re-run alone. Participant/condition/notes are editable and saved to `session.json`.
+  - **Device**: USB port (USB devices only unless "show all"), WiFi provisioning, capture rates,
+    `/status`, and the Python analysis environment.
+  - **Log**: every app and sidecar message.
+  Recording writes real sessions through `SessionWriter` + `start_polling`. All I/O is on worker
+  threads; failures surface in the Log and the status bar.
+- UI review without clicking: `NG_SNAPSHOT=<dir> [NG_SNAPSHOT_SESSION=<id>] [NG_SNAPSHOT_DEVICE=<host:port>]
+  target/release/nutriglass` saves a PNG of every page and view, then quits. With a device it first
+  records ~8 s with two markers.
 
 ## Verification commands
 ```sh
@@ -99,7 +113,7 @@ uv run --project backend python -m ruff check backend/src backend/tests
 uv run --project backend python -m eater.workspace --probe
 
 # Rust
-cargo test --workspace                                          # 11 passed (incl. sidecar integration)
+cargo test --workspace                                          # 15 passed (incl. sidecar integration)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p ng-ui                                  # target/release/nutriglass
 

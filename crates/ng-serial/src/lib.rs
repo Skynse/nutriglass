@@ -13,6 +13,8 @@ pub struct PortEntry {
     pub name: String,
     pub label: String,
     pub espressif: bool,
+    /// USB serial number: stable across re-enumeration, unlike the `/dev/ttyACM*` name.
+    pub serial: Option<String>,
 }
 
 /// Lists serial ports, marking Espressif USB devices (VID 0x303A).
@@ -27,13 +29,37 @@ pub fn list_ports() -> Vec<PortEntry> {
                     (Some(product), None) => product.clone(),
                     _ => p.port_name.clone(),
                 };
-                PortEntry { name: p.port_name, label, espressif: usb.vid == 0x303a }
+                PortEntry {
+                    name: p.port_name,
+                    label,
+                    espressif: usb.vid == 0x303a,
+                    serial: usb.serial_number.clone(),
+                }
             }
-            _ => PortEntry { name: p.port_name.clone(), label: p.port_name, espressif: false },
+            _ => PortEntry { name: p.port_name.clone(), label: p.port_name, espressif: false, serial: None },
         })
         .collect();
     out.sort_by_key(|p| (!p.espressif, p.name.clone()));
     out
+}
+
+/// Where a previously chosen port is now. The ESP32's native USB re-enumerates on every reset or
+/// flash and may come back under a new `/dev/ttyACM*` name, so it is followed by USB serial
+/// number, then by being the only Espressif device present.
+pub fn resolve_port<'a>(ports: &'a [PortEntry], name: &str, serial: Option<&str>) -> Option<&'a PortEntry> {
+    if let Some(port) = ports.iter().find(|p| p.name == name) {
+        return Some(port);
+    }
+    if let Some(serial) = serial
+        && let Some(port) = ports.iter().find(|p| p.serial.as_deref() == Some(serial))
+    {
+        return Some(port);
+    }
+    let mut espressif = ports.iter().filter(|p| p.espressif);
+    match (espressif.next(), espressif.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,5 +237,23 @@ impl Provisioner {
     pub fn status(&mut self) -> Result<String, SerialError> {
         self.send("NG STATUS")?;
         self.wait_prefix("NG STATE", Duration::from_secs(5))
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    fn port(name: &str, espressif: bool, serial: &str) -> PortEntry {
+        PortEntry { name: name.into(), label: String::new(), espressif, serial: Some(serial.into()) }
+    }
+
+    #[test]
+    fn follows_the_board_to_its_new_name() {
+        let ports = [port("/dev/ttyACM0", false, "CH343"), port("/dev/ttyACM2", true, "28:84")];
+        assert_eq!(resolve_port(&ports, "/dev/ttyACM1", Some("28:84")).unwrap().name, "/dev/ttyACM2");
+        assert_eq!(resolve_port(&ports, "/dev/ttyACM1", None).unwrap().name, "/dev/ttyACM2");
+        assert_eq!(resolve_port(&ports, "/dev/ttyACM0", None).unwrap().name, "/dev/ttyACM0");
+        assert!(resolve_port(&ports[..1], "/dev/ttyACM1", Some("28:84")).is_none());
     }
 }

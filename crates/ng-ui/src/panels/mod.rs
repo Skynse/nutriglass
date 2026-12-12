@@ -1,89 +1,67 @@
-//! The workspace panels. `mod.rs` holds the shared frame/card helpers so each panel reads as content.
+//! The four pages. `mod.rs` routes between them and holds the few helpers they share.
 
-pub mod behavior;
-pub mod connectivity;
 pub mod console;
-pub mod device;
-pub mod fusion;
-pub mod pipeline;
+pub mod record;
+pub mod review;
 pub mod sessions;
-pub mod signals;
-pub mod vision;
+pub mod setup;
 
-use crate::app::{NutriGlassApp, SessionRef, Tab};
+use crate::app::{NutriGlassApp, Page};
 use crate::jobs::Level;
 use crate::ui::theme::Tokens;
 use egui::RichText;
 
-/// Draws the active panel.
-pub fn show(app: &mut NutriGlassApp, ui: &mut egui::Ui, tab: Tab) {
-    match tab {
-        Tab::Connectivity => connectivity::show(app, ui),
-        Tab::Device => device::show(app, ui),
-        Tab::Sessions => sessions::show(app, ui),
-        Tab::Signals => signals::show(app, ui),
-        Tab::Vision => vision::show(app, ui),
-        Tab::Fusion => fusion::show(app, ui),
-        Tab::Behavior => behavior::show(app, ui),
-        Tab::Pipeline => pipeline::show(app, ui),
-        Tab::Console => console::show(app, ui),
+/// Draws the active page into the central area.
+pub fn show(app: &mut NutriGlassApp, ui: &mut egui::Ui) {
+    match app.page {
+        Page::Record => record::show(app, ui),
+        Page::Sessions => sessions::show(app, ui),
+        Page::Device => setup::show(app, ui),
+        Page::Log => padded(ui, |ui| console::show(app, ui)),
     }
 }
 
-/// A page body with the shared 12 px inset.
-pub fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, add);
+/// A page body with the shared inset.
+pub fn padded<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 16)).show(ui, add).inner
 }
 
-/// A section caption (uppercase, faint, semibold).
-pub fn heading(ui: &mut egui::Ui, text: &str) {
-    crate::widgets::section_header(ui, text);
-}
-
-/// A rounded card with the design system's surface and border.
-pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let t = Tokens::get(ui.ctx());
+/// The frame of a side panel: the chrome surface with a hairline on its inner edge.
+pub fn side_frame(t: &Tokens) -> egui::Frame {
     egui::Frame::new()
-        .fill(t.card)
-        .stroke(egui::Stroke::new(1.0, t.card_border))
-        .corner_radius(t.radius_lg)
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, add)
-        .inner
+        .fill(t.chrome)
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .stroke(egui::Stroke::new(1.0, t.separator))
 }
 
-/// The error + retry block shown when the Python sidecar is not running.
+/// A centred message for empty states.
+pub fn empty_state(ui: &mut egui::Ui, title: &str, detail: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() / 2.0 - 30.0).max(0.0));
+            ui.label(RichText::new(title).font(crate::ui::theme::semibold(14.0)).color(t.text_dim));
+            ui.add_space(4.0);
+            ui.label(RichText::new(detail).color(t.text_faint));
+        });
+    });
+}
+
+/// The error + retry line shown when the Python sidecar is not running. Returns whether it is.
 pub fn sidecar_gate(app: &mut NutriGlassApp, ui: &mut egui::Ui) -> bool {
     if app.jobs.sidecar.is_some() {
         return true;
     }
     let t = Tokens::get(ui.ctx());
     let message = app.jobs.sidecar_message();
-    ui.add(
-        egui::Label::new(RichText::new(format!("Python sidecar unavailable: {message}")).color(t.danger))
-            .wrap(),
-    );
-    if ui.button("Retry sidecar").clicked() {
-        app.jobs.retry_sidecar();
-        app.log(Level::Info, "sidecar: retry requested");
-    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Analysis backend unavailable: {message}")).color(t.danger));
+        if ui.button("Retry").clicked() {
+            app.jobs.retry_sidecar();
+            app.log(Level::Info, "sidecar: retry requested");
+        }
+    });
     false
-}
-
-/// The selected session, or a hint pointing at the Sessions tab.
-pub fn require_session(app: &NutriGlassApp, ui: &mut egui::Ui) -> Option<SessionRef> {
-    if let Some(session) = &app.selected {
-        return Some(session.clone());
-    }
-    let t = Tokens::get(ui.ctx());
-    ui.add(
-        egui::Label::new(
-            RichText::new("No session selected. Record one from Device, then pick it in Sessions.")
-                .color(t.text_faint),
-        )
-        .wrap(),
-    );
-    None
 }
 
 /// `yes`/`no` for a JSON boolean, with `—` for missing values.

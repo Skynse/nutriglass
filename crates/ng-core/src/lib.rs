@@ -76,6 +76,12 @@ pub struct SessionManifest {
     pub sensor_rate_hz: f32,
     pub camera_fps: f32,
     pub notes: String,
+    /// Participant / subject identifier entered by the operator.
+    #[serde(default)]
+    pub participant: String,
+    /// Experimental condition label.
+    #[serde(default)]
+    pub condition: String,
     #[serde(default)]
     pub samples: u64,
     #[serde(default)]
@@ -99,6 +105,8 @@ impl SessionManifest {
             sensor_rate_hz: 50.0,
             camera_fps: 5.0,
             notes: String::new(),
+            participant: String::new(),
+            condition: String::new(),
             samples: 0,
             frames: 0,
             duration_s: 0.0,
@@ -241,6 +249,79 @@ impl SessionWriter {
 impl Drop for SessionWriter {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+/// An operator annotation made during a recording, stored in `markers.csv`.
+///
+/// `host_ms` is on the same clock as the `host_ms` column of `sensor.csv`; `device_ms` is the newest
+/// device timestamp seen when the marker was placed (0 if none yet); `t_s` is seconds since the
+/// recording started.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub host_ms: u64,
+    pub device_ms: u64,
+    pub t_s: f32,
+    pub label: String,
+}
+
+pub const MARKERS_HEADER: &str = "host_ms,device_ms,t_s,label\n";
+
+/// Appends one marker to `<session>/markers.csv`, writing the header for a new file.
+pub fn append_marker(session: &Path, marker: &Marker) -> Result<(), CoreError> {
+    let path = session.join("markers.csv");
+    let fresh = !path.exists();
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    if fresh {
+        file.write_all(MARKERS_HEADER.as_bytes())?;
+    }
+    writeln!(file, "{},{},{:.3},{}", marker.host_ms, marker.device_ms, marker.t_s, csv_escape(&marker.label.replace(['\n', '\r'], " ")))?;
+    Ok(())
+}
+
+/// Reads `<session>/markers.csv`; a missing file is an empty list.
+pub fn read_markers(session: &Path) -> Vec<Marker> {
+    let Ok(text) = fs::read_to_string(session.join("markers.csv")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, ',');
+            let host_ms = parts.next()?.trim().parse().ok()?;
+            let device_ms = parts.next()?.trim().parse().ok()?;
+            let t_s = parts.next()?.trim().parse().ok()?;
+            let label = csv_unescape(parts.next().unwrap_or(""));
+            Some(Marker { host_ms, device_ms, t_s, label })
+        })
+        .collect()
+}
+
+/// Rewrites the operator-editable fields of `<session>/session.json`, keeping every other key.
+pub fn update_session_notes(
+    session: &Path,
+    participant: &str,
+    condition: &str,
+    notes: &str,
+) -> Result<(), CoreError> {
+    let path = session.join("session.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    if let Some(map) = value.as_object_mut() {
+        map.insert("participant".into(), participant.into());
+        map.insert("condition".into(), condition.into());
+        map.insert("notes".into(), notes.into());
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(&value)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn csv_unescape(field: &str) -> String {
+    let field = field.trim();
+    match field.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => field.to_string(),
     }
 }
 
@@ -462,6 +543,19 @@ pub fn parse_event_line(line: &str) -> Option<SensorEvent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn markers_roundtrip_with_commas_and_quotes() {
+        let dir = std::env::temp_dir().join(format!("ng-markers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("markers.csv"));
+        let first = super::Marker { host_ms: 10, device_ms: 5, t_s: 1.5, label: "meal start".into() };
+        let second = super::Marker { host_ms: 20, device_ms: 9, t_s: 3.25, label: "spill, \"left\" side".into() };
+        super::append_marker(&dir, &first).unwrap();
+        super::append_marker(&dir, &second).unwrap();
+        assert_eq!(super::read_markers(&dir), vec![first, second]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
