@@ -565,7 +565,16 @@ impl NutriGlassApp {
                     self.device.last_error = Some(message.clone());
                     self.log(Level::Warn, message);
                 }
-                ng_net::DeviceEvent::Stopped => self.on_stream_stopped(),
+                ng_net::DeviceEvent::Stopped(Ok(())) => self.on_stream_stopped(),
+                ng_net::DeviceEvent::Stopped(Err(error)) => {
+                    self.device.live = None;
+                    self.device.stopping = false;
+                    self.device.recording = None;
+                    self.device.finished = None;
+                    self.device.last_error = Some(error.clone());
+                    self.log(Level::Error, format!("stream failed, check incomplete recording: {error}"));
+                    self.refresh_sessions();
+                }
             }
         }
     }
@@ -993,8 +1002,8 @@ impl eframe::App for NutriGlassApp {
 
 impl Drop for NutriGlassApp {
     fn drop(&mut self) {
-        if let Some(live) = &self.device.live {
-            live.request_stop();
+        if let Some(live) = &mut self.device.live {
+            live.stop_and_wait();
         }
     }
 }
@@ -1093,9 +1102,10 @@ impl NutriGlassApp {
     }
 
     fn stop_background_work(&mut self) {
-        if let Some(live) = &self.device.live {
-            live.request_stop();
+        if let Some(live) = &mut self.device.live {
+            live.stop_and_wait();
         }
+        self.poll_device();
         self.jobs.shutdown();
     }
 }

@@ -236,7 +236,7 @@ fn live_view(app: &mut NutriGlassApp, ui: &mut egui::Ui, t: &Tokens) {
             },
             chewing.and_then(|c| c.then_some(t.accent)),
         ),
-        ("Chews", status.as_ref().map_or("—".into(), |s| s.chews.to_string()), None),
+        ("Chews since boot", status.as_ref().map_or("—".into(), |s| s.chews.to_string()), None),
         ("Chew rate", status.as_ref().map_or("—".into(), |s| format!("{:.0} /min", s.rate_cpm)), None),
         ("Signal", status.as_ref().map_or("—".into(), |s| format!("{} dBm", s.rssi)), None),
     ]);

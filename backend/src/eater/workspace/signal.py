@@ -35,39 +35,35 @@ def analyze_session(
     if len(sensor) < 10:
         raise ValueError("session has too few sensor samples")
 
-    from scipy.signal import butter, filtfilt, find_peaks
+    from scipy.signal import find_peaks
 
-    t = relative_seconds(sensor["device_ms"]).to_numpy()
-    dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.02
-    fs = 1.0 / max(dt, 1e-4)
-    envelope = sensor["envelope"].to_numpy(dtype=float)
-    threshold = sensor["threshold"].to_numpy(dtype=float) if "threshold" in sensor else np.zeros_like(envelope)
+    t, fs, envelope, filtered, chewing, spans = _prepare_signal(sensor)
+    threshold = (
+        sensor["threshold"].to_numpy(dtype=float) if "threshold" in sensor else np.zeros_like(envelope)
+    )
     noise = sensor["noise"].to_numpy(dtype=float) if "noise" in sensor else np.zeros_like(envelope)
-    chewing = sensor["chewing"].to_numpy(dtype=int) if "chewing" in sensor else np.zeros(len(envelope), int)
-
-    filtered = envelope.copy()
-    try:
-        b, a = butter(4, [0.5, 4.0], btype="bandpass", fs=fs)
-        filtered = filtfilt(b, a, envelope - np.mean(envelope))
-    except Exception:
-        filtered = envelope - np.mean(envelope)
-
-    distance = max(1, int(0.25 * fs))
+    distance = max(1, round(0.25 * fs))
     prominence = float(params.get("prominence") or max(1.0, np.std(filtered) * 0.6))
-    peaks, _ = find_peaks(filtered, distance=distance, prominence=prominence)
+    peaks = np.concatenate(
+        [
+            start + find_peaks(filtered[start:end], distance=distance, prominence=prominence)[0]
+            for start, end in spans
+        ]
+    )
     peak_t = t[peaks]
-    intervals = np.diff(peak_t)
-    rate_cpm = float(60.0 / np.median(intervals)) if len(intervals) else 0.0
-
-    # Only count peaks inside runs where the firmware or the signal says chewing.
-    chew_runs = _chew_runs(t, chewing)
-    in_chew = np.zeros(len(t), bool)
-    for start, end in chew_runs:
-        in_chew |= (t >= start) & (t <= end)
-    chew_peaks = peaks[in_chew[peaks]] if len(peaks) else peaks
+    # Motion outside firmware bouts remains visible but cannot set chewing cadence.
+    in_chew = chewing.astype(bool)
+    chew_peaks = peaks[in_chew[peaks]]
+    chew_runs = []
+    intervals = []
+    for start, end in spans:
+        for a, b in _chew_runs(t[start:end], chewing[start:end]):
+            chew_runs.append((a, b))
+            intervals.extend(np.diff(peak_t[(peak_t >= a) & (peak_t <= b) & in_chew[peaks]]))
+    rate_cpm = float(60.0 / np.median(intervals)) if intervals else None
 
     progress(65.0, "computing window features")
-    features = _window_features(t, envelope, filtered, fs, chewing)
+    features = _segment_features(t, envelope, filtered, fs, chewing, spans)
     if should_stop():
         raise RuntimeError("cancelled")
 
@@ -109,7 +105,9 @@ def analyze_session(
         "peaks_total": int(len(peaks)),
         "chew_peaks": int(len(chew_peaks)),
         "chewing_fraction": round(float(chewing.mean()), 3),
-        "chewing_rate_cpm": round(rate_cpm, 1),
+        "chewing_rate_cpm": round(rate_cpm, 1) if rate_cpm is not None else None,
+        "chew_intervals": len(intervals),
+        "sensor_gaps": len(spans) - 1,
         "chew_runs": len(chew_runs),
         "active_chewing_s": round(sum(end - start for start, end in chew_runs), 2),
         "peak_interval_mean_s": round(float(np.mean(intervals)), 3) if len(intervals) else None,
@@ -155,7 +153,7 @@ def _window_features(
 ) -> pd.DataFrame:
     from scipy.signal import welch
 
-    win = max(8, int(2.0 * fs))
+    win = max(8, round(2.0 * fs))
     step = max(1, win // 2)
     rows = []
     for start in range(0, max(1, len(envelope) - win + 1), step):
@@ -165,9 +163,11 @@ def _window_features(
         seg_chew = chewing[start:end]
         if len(seg_f) < 8:
             continue
-        freqs, power = welch(seg_f, fs=fs, nperseg=min(len(seg_f), max(8, int(fs * 2))))
+        freqs, power = welch(seg_f, fs=fs, nperseg=min(len(seg_f), max(8, round(fs * 2))))
         band = (freqs >= 1.0) & (freqs <= 4.0)
-        total = float(np.trapezoid(power, freqs)) if hasattr(np, "trapezoid") else float(np.trapz(power, freqs))
+        total = (
+            float(np.trapezoid(power, freqs)) if hasattr(np, "trapezoid") else float(np.trapz(power, freqs))
+        )
         band_energy = (
             float(np.trapezoid(power[band], freqs[band]))
             if band.any() and hasattr(np, "trapezoid")
@@ -182,7 +182,9 @@ def _window_features(
                 "peak": float(np.max(seg_f)),
                 "chewing_fraction": float(seg_chew.mean()),
                 "band_ratio": float(band_energy / total) if total > 1e-9 else 0.0,
-                "spectral_centroid": float(np.sum(freqs * power) / np.sum(power)) if np.sum(power) > 1e-9 else 0.0,
+                "spectral_centroid": float(np.sum(freqs * power) / np.sum(power))
+                if np.sum(power) > 1e-9
+                else 0.0,
                 "kurtosis": float(pd.Series(seg_f).kurt()) if len(seg_f) > 3 else 0.0,
             }
         )
@@ -259,22 +261,51 @@ def train_model(session_paths: list[str], model_type: str = "rf", out_path: str 
     }
 
 
-def _window_features_for_session(session: SessionData) -> pd.DataFrame:
-    sensor = session.sensor
-    if sensor.empty:
-        return pd.DataFrame()
-    t = relative_seconds(sensor["device_ms"]).to_numpy()
-    fs = 1.0 / max(float(np.median(np.diff(t))), 1e-4) if len(t) > 1 else 50.0
-    env = sensor["envelope"].to_numpy(dtype=float)
+def _prepare_signal(sensor: pd.DataFrame):
+    """Filter contiguous observations separately. Never interpolate across a lost packet."""
     from scipy.signal import butter, filtfilt
 
-    try:
-        b, a = butter(4, [0.5, 4.0], btype="bandpass", fs=fs)
-        filtered = filtfilt(b, a, env - np.mean(env))
-    except Exception:
-        filtered = env - np.mean(env)
+    t = relative_seconds(sensor["device_ms"]).to_numpy()
+    env = sensor["envelope"].to_numpy(dtype=float)
+    if not np.isfinite(t).all() or not np.isfinite(env).all():
+        raise ValueError("nonfinite sensor timestamp or envelope")
+    dt = np.diff(t)
+    step = float(np.median(dt)) if len(dt) else 0.02
+    if step <= 0 or step >= 0.125:
+        raise ValueError("invalid sampling rate for the 0.5–4 Hz jaw filter")
+    fs = 1.0 / step
+    gaps = dt > 3 * step + 1e-9
+    if "seq" in sensor:
+        seq = sensor["seq"].to_numpy(dtype=float)
+        if not np.isfinite(seq).all() or (np.diff(seq) <= 0).any():
+            raise ValueError("invalid or non-increasing sensor sequence")
+        gaps |= np.diff(seq) != 1
+    edges = [0, *(np.flatnonzero(gaps) + 1), len(env)]
+    spans = list(zip(edges[:-1], edges[1:], strict=True))
     chewing = sensor["chewing"].to_numpy(dtype=int) if "chewing" in sensor else np.zeros(len(env), int)
-    return _window_features(t, env, filtered, fs, chewing)
+    if not np.isin(chewing, [0, 1]).all():
+        raise ValueError("invalid chewing flag")
+    b, a = butter(4, [0.5, 4.0], btype="bandpass", fs=fs)
+    filtered = np.empty_like(env)
+    for start, end in spans:
+        part = env[start:end]
+        centered = part - part.mean()
+        filtered[start:end] = filtfilt(b, a, centered) if len(part) > 3 * max(len(a), len(b)) else centered
+    return t, fs, env, filtered, chewing, spans
+
+
+def _segment_features(t, env, filtered, fs, chewing, spans):
+    blocks = [
+        _window_features(t[a:b], env[a:b], filtered[a:b], fs, chewing[a:b]) for a, b in spans if b - a >= 8
+    ]
+    return pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame()
+
+
+def _window_features_for_session(session: SessionData) -> pd.DataFrame:
+    if session.sensor.empty:
+        return pd.DataFrame()
+    t, fs, env, filtered, chewing, spans = _prepare_signal(session.sensor)
+    return _segment_features(t, env, filtered, fs, chewing, spans)
 
 
 def classify_session(path: str | Path, model_path: str | Path) -> dict:
@@ -294,4 +325,7 @@ def classify_session(path: str | Path, model_path: str | Path) -> dict:
     result["prediction"] = pred
     result.to_csv(out / "chew_classification.csv", index=False)
     counts = pd.Series(pred).value_counts().to_dict()
-    return {"csv": str(out / "chew_classification.csv"), "counts": {str(k): int(v) for k, v in counts.items()}}
+    return {
+        "csv": str(out / "chew_classification.csv"),
+        "counts": {str(k): int(v) for k, v in counts.items()},
+    }

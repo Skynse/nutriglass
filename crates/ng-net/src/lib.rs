@@ -94,7 +94,11 @@ fn http_get_port(host: &str, port: u16, path: &str) -> Result<HttpResponse, NetE
 }
 
 fn write_request(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), NetError> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     while !data.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(NetError::Http("timed out writing device request".into()));
+        }
         match stream.write(data) {
             Ok(0) => return Err(NetError::Http("connection closed while writing".into())),
             Ok(n) => data = &data[n..],
@@ -116,7 +120,7 @@ fn retryable(error: &std::io::Error) -> bool {
 }
 
 /// Reads headers, then exactly `Content-Length` body bytes (or until EOF).
-fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, NetError> {
+fn read_response(stream: &mut impl Read, deadline: Instant) -> Result<Vec<u8>, NetError> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     let mut header_end: Option<usize> = None;
@@ -185,6 +189,9 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, NetError> {
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
     {
+        if body.len() < len {
+            return Err(NetError::Http("truncated response body".into()));
+        }
         body.truncate(len);
     }
     if code != 200 {
@@ -255,7 +262,7 @@ pub enum DeviceEvent {
     Samples(Vec<SensorSample>),
     Events(Vec<SensorEvent>),
     Error(String),
-    Stopped,
+    Stopped(Result<(), String>),
 }
 
 pub struct PollHandle {
@@ -269,6 +276,29 @@ impl PollHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+fn check_clock(previous: u64, current: u64) -> Result<(), String> {
+    if current < previous {
+        return Err("device clock reset during recording; start a new session".into());
+    }
+    Ok(())
+}
+
+// A failed worker must stop its siblings before the coordinator joins them.
+fn worker(stop: Arc<AtomicBool>, job: impl FnOnce() -> Result<(), String> + Send + 'static)
+    -> JoinHandle<Result<(), String>>
+{
+    std::thread::spawn(move || {
+        struct StopOnExit(Arc<AtomicBool>);
+        impl Drop for StopOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _guard = StopOnExit(stop);
+        job()
+    })
 }
 
 /// Starts frame, sensor and status pollers. Recording is enabled when `writer` is supplied.
@@ -287,26 +317,43 @@ pub fn start_polling(
     let host2 = host.clone();
     let fps = fps.clamp(0.5, 30.0);
     let sensor_hz = sensor_hz.clamp(1.0, 50.0);
-    let writer2 = writer.clone();
+    let recording = session_root.is_some();
     let thread = std::thread::spawn(move || {
+        // The first sensor poll can backfill ~41 seconds. Bound new recordings
+        // to the device uptime observed at start, retaining raw counter values.
+        let start_ms = if recording {
+            match DeviceClient::new(host2.clone()).status() {
+                Ok(status) if status.uptime_ms > 0 => status.uptime_ms,
+                result => {
+                    let message = result.err().map_or_else(|| "missing device uptime".to_string(), |e| e.to_string());
+                    let _ = tx.send(DeviceEvent::Stopped(Err(format!("recording start: {message}"))));
+                    return;
+                }
+            }
+        } else { 0 };
+        if let Some(w) = writer.lock().expect("new recording mutex").as_mut() {
+            w.set_recording_start(start_ms);
+        }
         let frame_tx = tx2.clone();
         let frame_host = host2.clone();
         let frame_stop = stop2.clone();
-        let frame_writer = writer2.clone();
-        let frame_thread = std::thread::spawn(move || {
+        let frame_writer = writer.clone();
+        let frame_thread = worker(stop2.clone(), move || {
             let client = DeviceClient::new(frame_host);
             let period = Duration::from_secs_f32(1.0 / fps);
             let mut last_error = Instant::now() - Duration::from_secs(10);
             let mut consecutive_errors = 0u32;
+            let mut last_frame = start_ms;
             while !frame_stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 match client.capture() {
                     Ok(frame) => {
                         consecutive_errors = 0;
-                        if let Ok(mut guard) = frame_writer.lock()
-                            && let Some(w) = guard.as_mut() {
-                                let _ = w.append_frame(&frame, ng_core::now_ms());
-                            }
+                        if let Some(w) = frame_writer.lock().map_err(|_| "writer lock failed")?.as_mut() {
+                            check_clock(last_frame, frame.device_ms)?;
+                            last_frame = frame.device_ms;
+                            w.append_frame(&frame, ng_core::now_ms()).map_err(|e| format!("frame write: {e}"))?;
+                        }
                         let _ = frame_tx.send(DeviceEvent::Frame(frame));
                     }
                     Err(e) => {
@@ -324,13 +371,14 @@ pub fn start_polling(
                     std::thread::sleep(wait);
                 }
             }
+            Ok(())
         });
 
         let sensor_tx = tx2.clone();
         let sensor_host = host2.clone();
         let sensor_stop = stop2.clone();
-        let sensor_writer = writer2.clone();
-        let sensor_thread = std::thread::spawn(move || {
+        let sensor_writer = writer.clone();
+        let sensor_thread = worker(stop2.clone(), move || {
             let client = DeviceClient::new(sensor_host);
             let period = Duration::from_secs_f32(1.0 / sensor_hz);
             let mut since = 0u64;
@@ -341,16 +389,16 @@ pub fn start_polling(
             while !sensor_stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 match client.sensor_since(since) {
-                    Ok((samples, latest)) => {
+                    Ok((mut samples, latest)) => {
+                        samples.retain(|s| s.device_ms >= start_ms);
                         consecutive_errors = 0;
                         since = latest.max(since);
                         if !samples.is_empty() {
-                            if let Ok(mut guard) = sensor_writer.lock()
-                                && let Some(w) = guard.as_mut() {
-                                    for s in &samples {
-                                        let _ = w.append_sample(s);
-                                    }
+                            if let Some(w) = sensor_writer.lock().map_err(|_| "writer lock failed")?.as_mut() {
+                                for s in &samples {
+                                    w.append_sample(s).map_err(|e| format!("sensor write: {e}"))?;
                                 }
+                            }
                             let _ = sensor_tx.send(DeviceEvent::Samples(samples));
                         }
                     }
@@ -366,15 +414,15 @@ pub fn start_polling(
                 // single-threaded HTTP task.
                 if Instant::now() >= next_events {
                     next_events = Instant::now() + Duration::from_secs(1);
-                    if let Ok((events, latest)) = client.events_since(event_since) {
+                    if let Ok((mut events, latest)) = client.events_since(event_since) {
+                        events.retain(|e| e.device_ms >= start_ms);
                         event_since = latest.max(event_since);
                         if !events.is_empty() {
-                            if let Ok(mut guard) = sensor_writer.lock()
-                                && let Some(w) = guard.as_mut() {
-                                    for e in &events {
-                                        let _ = w.append_event(e);
-                                    }
+                            if let Some(w) = sensor_writer.lock().map_err(|_| "writer lock failed")?.as_mut() {
+                                for e in &events {
+                                    w.append_event(e).map_err(|err| format!("event write: {err}"))?;
                                 }
+                            }
                             let _ = sensor_tx.send(DeviceEvent::Events(events));
                         }
                     }
@@ -386,29 +434,38 @@ pub fn start_polling(
                     std::thread::sleep(wait);
                 }
             }
+            Ok(())
         });
 
         let status_tx = tx2.clone();
         let status_host = host2.clone();
         let status_stop = stop2.clone();
-        let status_thread = std::thread::spawn(move || {
+        let status_thread = worker(stop2.clone(), move || {
             let client = DeviceClient::new(status_host);
+            let mut last_uptime = start_ms;
             while !status_stop.load(Ordering::Relaxed) {
                 if let Ok(status) = client.status() {
+                    check_clock(last_uptime, status.uptime_ms)?;
+                    last_uptime = status.uptime_ms;
                     let _ = status_tx.send(DeviceEvent::Status(status));
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
+            Ok(())
         });
 
-        let _ = frame_thread.join();
-        let _ = sensor_thread.join();
-        let _ = status_thread.join();
-        if let Ok(mut guard) = writer.lock()
-            && let Some(w) = guard.as_mut() {
-                let _ = w.finish();
+        let mut result = Ok(());
+        for worker in [frame_thread, sensor_thread, status_thread] {
+            let outcome = worker.join().unwrap_or_else(|_| Err("recording worker panicked".into()));
+            result = result.and(outcome);
+        }
+        let result = result.and_then(|()| {
+            if let Some(w) = writer.lock().map_err(|_| "writer lock failed")?.as_mut() {
+                w.finish().map_err(|e| format!("finalising recording: {e}"))?;
             }
-        let _ = tx.send(DeviceEvent::Stopped);
+            Ok(())
+        });
+        let _ = tx.send(DeviceEvent::Stopped(result));
     });
 
     PollHandle { stop, events: rx, thread, session_root }
@@ -433,6 +490,55 @@ mod tests {
             }
         });
         ("127.0.0.1".to_string(), port)
+    }
+
+    #[test]
+    fn retries_a_timeout_mid_response_and_stops_at_content_length() {
+        struct Fragments(std::vec::IntoIter<std::io::Result<&'static [u8]>>);
+        impl Read for Fragments {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let chunk = self.0.next().expect("read beyond the declared body")?;
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        let parts: Vec<std::io::Result<&[u8]>> = vec![
+            Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Seq: 7\r\n\r"),
+            Ok(b"\nhe"),
+            Err(std::io::ErrorKind::TimedOut.into()),
+            Err(std::io::ErrorKind::WouldBlock.into()),
+            Ok(b"llo"),
+        ];
+        let raw = read_response(&mut Fragments(parts.into_iter()), Instant::now() + REQUEST_DEADLINE).unwrap();
+        let response = parse_response(&raw).unwrap();
+        assert_eq!(response.header("x-seq"), Some("7"));
+        assert_eq!(response.body, b"hello");
+    }
+
+    #[test]
+    fn handles_eof_and_error_status_without_content_length() {
+        let read = |mut bytes: &[u8]| {
+            let raw = read_response(&mut bytes, Instant::now() + REQUEST_DEADLINE)?;
+            parse_response(&raw)
+        };
+        assert_eq!(read(b"HTTP/1.1 200 OK\r\n\r\nhello").unwrap().body, b"hello");
+        assert!(matches!(read(b"HTTP/1.1 503 Service Unavailable\r\n\r\nno"), Err(NetError::Status(503))));
+    }
+
+    #[test]
+    fn rejects_truncated_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert!(parse_response(raw).is_err());
+    }
+
+    #[test]
+    fn reboot_or_write_error_stops_polling() {
+        assert!(check_clock(90000, 100).is_err());
+        assert!(check_clock(90000, 90100).is_ok());
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = worker(stop.clone(), || Err("disk full".into()));
+        assert!(task.join().unwrap().is_err());
+        assert!(stop.load(Ordering::Relaxed));
     }
 
     #[test]

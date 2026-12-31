@@ -204,16 +204,17 @@ def run_pipeline(params: dict) -> dict:
     path = _session_path(params)
     requested = params.get("steps") or list(STAGE_ORDER)
     steps = [str(s) for s in requested if str(s) in STAGE_ORDER]
-    if not steps:
-        raise ValueError(f"no known steps in {requested!r}")
+    if not steps or len(steps) != len(requested):
+        raise ValueError(f"invalid steps in {requested!r}")
+    if steps != [name for name in STAGE_ORDER if name in steps]:
+        raise ValueError("pipeline steps must be unique and in dependency order")
     progress, should_stop = job_runner("pipeline")
     total = len(steps)
     results = []
     metrics = None
     for index, step in enumerate(steps):
         if should_stop():
-            results.append({"name": step, "ok": False, "error": "cancelled"})
-            break
+            raise RuntimeError("pipeline cancelled")
 
         def stage_progress(pct: float, message: str, _index=index, _step=step) -> None:
             progress((_index + pct / 100.0) * 100.0 / total, f"{_step}: {message}")
@@ -235,10 +236,9 @@ def run_pipeline(params: dict) -> dict:
                 summary = result.get("metrics")
             results.append({"name": step, "ok": True, "summary": _compact(summary)})
         except Exception as exc:
-            results.append({"name": step, "ok": False, "error": str(exc)[:1000]})
-            emit({"event": "log", "level": "warn", "message": f"{step} failed: {exc}"})
-        if should_stop():
-            break
+            raise RuntimeError(f"{step} failed: {exc}") from exc
+        if stage_stop():
+            raise RuntimeError(f"{step} cancelled")
     progress(100.0, "pipeline finished")
     return {"steps": results, "metrics": metrics, "path": str(path)}
 

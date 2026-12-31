@@ -138,7 +138,11 @@ fn result_figures(ui: &mut egui::Ui, metrics: &Value) {
     let plain = |v: Option<f64>, unit: &str| v.map_or("—".to_string(), |v| format!("{}{unit}", widgets::fmt_number(v)));
     let consumed = metrics.get("plate").and_then(|p| p.get("consumed_fraction")).and_then(Value::as_f64);
     widgets::readout_row(ui, &[
-        ("Meal duration", dur("meal_duration_s"), None),
+        (match metrics.get("duration_source").and_then(Value::as_str) {
+            Some("confirmed_bite_span") => "Confirmed bite span",
+            Some("chewing_bout_span") => "Chewing bout span",
+            _ => "Meal duration",
+        }, dur("meal_duration_s"), None),
         ("Meal start", dur("meal_start_s"), None),
         ("Meal end", dur("meal_end_s"), None),
         ("Plate consumed", pct(consumed), None),

@@ -354,18 +354,22 @@ fn run_action(open: &mut Provisioner, action: SerialAction, events: &Sender<Seri
 pub struct LiveStream {
     stop: Arc<std::sync::atomic::AtomicBool>,
     pub events: Receiver<DeviceEvent>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveStream {
     pub fn start(host: String, fps: f32, sensor_hz: f32, writer: Option<SessionWriter>) -> Self {
         let handle = ng_net::start_polling(host, fps, sensor_hz, writer);
         let PollHandle { stop, events, thread, session_root: _ } = handle;
-        // The poller finalises the session writer when it exits; joining on a helper thread keeps
-        // that off the UI thread.
-        std::thread::spawn(move || {
+        // Keep the join handle so application exit cannot abandon buffered writes.
+        Self { stop, events, thread: Some(thread) }
+    }
+
+    pub fn stop_and_wait(&mut self) {
+        self.request_stop();
+        if let Some(thread) = self.thread.take() {
             let _ = thread.join();
-        });
-        Self { stop, events }
+        }
     }
 
     pub fn request_stop(&self) {
@@ -374,9 +378,12 @@ impl LiveStream {
 }
 
 impl Drop for LiveStream {
-    /// Dropping the stream must never leave the pollers running against a dead channel.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
+        // Replacing a preview should not block the UI.
+        if let Some(thread) = self.thread.take() {
+            std::thread::spawn(move || { let _ = thread.join(); });
+        }
     }
 }
 
@@ -713,7 +720,7 @@ impl Jobs {
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(scan_sessions());
+            let _ = tx.send(scan_sessions(&crate::app::sessions_dir()));
         });
         self.scan_rx = Some(rx);
     }
@@ -728,9 +735,13 @@ impl Jobs {
     }
 }
 
-fn scan_sessions() -> Result<Vec<SessionEntry>, String> {
-    let directory = ng_core::repo_root().join("sessions");
-    let entries = std::fs::read_dir(&directory).map_err(|e| format!("cannot read {}: {e}", directory.display()))?;
+fn scan_sessions(directory: &Path) -> Result<Vec<SessionEntry>, String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        // The ignored sessions folder does not exist until the first recording.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", directory.display())),
+    };
     let mut sessions = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else { continue };
@@ -773,4 +784,22 @@ fn first_frame(root: &Path) -> Option<PathBuf> {
         .collect();
     frames.sort();
     frames.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_sessions;
+
+    #[test]
+    fn fresh_checkout_has_no_sessions_but_invalid_paths_still_fail() {
+        let base = std::env::temp_dir().join(format!("ng-scan-{}-{}", std::process::id(), ng_core::now_ms()));
+        std::fs::create_dir(&base).unwrap();
+        let path = base.join("sessions");
+        assert!(scan_sessions(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        std::fs::write(&path, b"file instead of directory").unwrap();
+        assert!(scan_sessions(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(base).unwrap();
+    }
 }

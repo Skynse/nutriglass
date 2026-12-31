@@ -32,7 +32,13 @@ fn main() {
                 eprintln!("error: {error}");
                 last_error = Some(error);
             }
-            Ok(DeviceEvent::Stopped) => break,
+            Ok(DeviceEvent::Stopped(result)) => {
+                if let Err(e) = result {
+                    errors += 1;
+                    last_error = Some(e);
+                }
+                break;
+            }
             Err(_) => {}
         }
     }

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
+import pandas as pd
+import pytest
+
 from eater.workspace import signal
 from eater.workspace.server import _jsonable
 
@@ -64,3 +68,38 @@ def test_signal_progress_and_cancel(demo_session):
         assert "cancelled" in str(exc)
         return
     raise AssertionError("a cancelled signal run should raise")
+
+
+def test_nonchewing_motion_does_not_set_cadence(sensor_factory):
+    session = sensor_factory([], duration_s=20)
+    data = pd.read_csv(session / "sensor.csv")
+    data["envelope"] = 4 + 2 * np.sin(2 * np.pi * 2 * data["device_ms"] / 1000)
+    data.to_csv(session / "sensor.csv", index=False)
+    summary = signal.analyze_session(session)["summary"]
+    assert summary["peaks_total"] == 40
+    assert summary["chew_peaks"] == summary["chew_intervals"] == 0
+    assert summary["chewing_rate_cpm"] is None
+
+
+def test_cadence_and_features_do_not_bridge_missing_data(sensor_factory):
+    session = sensor_factory([(0, 20)], duration_s=20)
+    data = pd.read_csv(session / "sensor.csv")
+    data["envelope"] = 10 + 5 * np.sin(2 * np.pi * 2 * data["device_ms"] / 1000)
+    data.drop(index=range(400, 600)).to_csv(session / "sensor.csv", index=False)
+    summary = signal.analyze_session(session)["summary"]
+    assert summary["sensor_gaps"] == 1
+    assert summary["chew_runs"] == 2
+    assert summary["chew_intervals"] == summary["chew_peaks"] - 2
+    assert summary["chewing_rate_cpm"] == pytest.approx(120, abs=1)
+    assert summary["active_chewing_s"] == pytest.approx(15.96)
+    assert summary["features_rows"] == 14
+    assert summary["peak_interval_mean_s"] == pytest.approx(0.5, abs=0.02)
+
+
+def test_bad_envelope_is_not_silent_rest(sensor_factory):
+    session = sensor_factory([])
+    data = pd.read_csv(session / "sensor.csv")
+    data.loc[20, "envelope"] = np.nan
+    data.to_csv(session / "sensor.csv", index=False)
+    with pytest.raises(ValueError, match="nonfinite"):
+        signal.analyze_session(session)
