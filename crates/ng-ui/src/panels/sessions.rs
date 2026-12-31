@@ -130,7 +130,13 @@ fn session_row(ui: &mut egui::Ui, t: &Tokens, entry: &SessionEntry, selected: bo
         egui::FontId::proportional(11.0),
         t.text_faint,
     );
-    let (badge, color) = if entry.analyzed { ("analyzed", t.accent_text) } else { ("raw", t.text_faint) };
+    let (badge, color) = if m.source == "device" && m.finished_at.is_none() {
+        ("incomplete", t.danger)
+    } else if entry.analyzed {
+        ("analyzed", t.accent_text)
+    } else {
+        ("raw", t.text_faint)
+    };
     painter.text(
         egui::pos2(rect.right() - 10.0, rect.top() + 14.0),
         egui::Align2::RIGHT_CENTER,
@@ -176,7 +182,8 @@ fn header(app: &mut NutriGlassApp, ui: &mut egui::Ui, t: &Tokens) {
             } else {
                 let analyzed = app.review.results.as_ref().is_some_and(|r| r.analyzed());
                 let label = if analyzed { "Re-analyze" } else { "Analyze" };
-                let ready = app.jobs.sidecar.is_some() && !app.jobs.any_running();
+                let ready = app.jobs.sidecar.is_some() && !app.jobs.any_running()
+                    && (m.source != "device" || m.finished_at.is_some());
                 let button = egui::Button::new((
                     theme::icon(icons::PLAY).size(13.0).color(t.text),
                     RichText::new(label).font(theme::semibold(12.5)).color(t.text),

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +52,45 @@ def pipeline_dir(root: str | Path) -> Path:
     out = Path(root) / "pipeline"
     out.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def archive_results(root: Path, stage: str) -> None:
+    """Retire derived files and their dependents before a rerun, preserving prior work."""
+    out = pipeline_dir(root)
+    files = {
+        "vision": ["vision_summary.json", "detections.csv", "annotated"],
+        "fusion": ["fusion_summary.json", "fusion.csv"],
+        "behavior": ["metrics.json", *[p.name for p in out.glob("behavior_*.png")]],
+    }
+    archive = None
+    for name in list(files)[list(files).index(stage):]:
+        for filename in files[name]:
+            original = out / filename
+            if original.exists():
+                if archive is None:
+                    archive = Path(tempfile.mkdtemp(prefix=".previous-", dir=out))
+                original.rename(archive / filename)
+
+
+def session_chews(session: SessionData) -> pd.Series:
+    """Firmware reports total since boot. Only increments within the session are observed."""
+    sensor = session.sensor
+    counts = sensor["chews"].astype("int64")
+    if (counts.diff() < 0).any():
+        raise ValueError("device chew counter reset; separate the recordings before analysis")
+    # Older device recordings can include an initial history buffer. When
+    # present, use the last count before camera observation as the baseline.
+    baseline = counts.iloc[0]
+    if (
+        session.manifest.get("source") == "device"
+        and not session.manifest.get("recording_start_device_ms")
+        and not session.frames.empty
+        and "device_ms" in session.frames
+    ):
+        before = counts[sensor["device_ms"] < session.frames["device_ms"].iloc[0]]
+        if not before.empty:
+            baseline = before.iloc[-1]
+    return (counts - baseline).clip(lower=0)
 
 
 def _read_csv(path: Path) -> pd.DataFrame:
@@ -132,7 +172,11 @@ def load_session(path: str | Path) -> SessionData:
         raise FileNotFoundError(f"session not found: {root}")
     manifest_path = root / "session.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"id": root.name}
+    if manifest.get("source") == "device" and not manifest.get("finished_at"):
+        raise ValueError("recording is unfinished or interrupted; inspect raw files before analysis")
     sensor = _read_csv(root / "sensor.csv")
+    if "device_ms" in sensor and (sensor["device_ms"].diff() <= 0).any():
+        raise ValueError("non-increasing sensor clock; check for a device reboot")
     if "chewing" in sensor:
         sensor["chewing"] = sensor["chewing"].astype(int)
     frames = _read_csv(root / "frames.csv")
@@ -166,7 +210,7 @@ def scan_session(path: str | Path) -> dict:
         if "chewing" in sensor:
             summary["chewing_fraction"] = round(float(sensor["chewing"].mean()), 3)
         if "chews" in sensor:
-            summary["chews"] = int(sensor["chews"].max())
+            summary["chews"] = int(session_chews(session).iloc[-1])
     if not frames.empty and "file" in frames:
         first = frames.iloc[0]["file"]
         candidate = session.root / "frames" / str(first)

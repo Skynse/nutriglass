@@ -16,15 +16,14 @@ Outputs, all under ``<session>/pipeline/``::
     annotated/         optionally, the frame with boxes and bite markers drawn
     vision_summary.json
 
-Everything degrades gracefully: a missing model, missing ``ultralytics`` or missing MediaPipe
-produces a summary with ``available: false`` and a note instead of an exception.
+Both models must run successfully to report a bite count. Missing models and
+inference failures stop the stage so they cannot appear as zero bites.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .sessions import load_session, pipeline_dir, project_root
+from .sessions import archive_results, load_session, pipeline_dir, project_root
 
 # LiteRT/TFLite log spam from MediaPipe would otherwise interleave with the JSON protocol.
 os.environ.setdefault("GLOG_minloglevel", "2")
@@ -319,6 +318,7 @@ def analyze_session(
     should_stop = should_stop or (lambda: False)
 
     session = load_session(path)
+    archive_results(session.root, "vision")
     if session.frames.empty or "file" not in session.frames:
         raise ValueError("session has no frames.csv; record a session with the camera first")
 
@@ -342,14 +342,20 @@ def analyze_session(
         model, yolo_error = None, "YOLO disabled in the run parameters"
     else:
         model, yolo_error = _load_yolo(yolo_weights(params), conf, log_lines.append)
+    if model is None:
+        raise RuntimeError(f"bite detection requires YOLO: {yolo_error}")
     hands_engine, hands_error = _load_hands(log_lines.append)
+    if hands_engine is None:
+        raise RuntimeError(f"bite detection requires hand tracking: {hands_error}")
+    evidence = params.get("bite_evidence", "food")
+    if evidence not in ("food", "legacy_dish"):
+        raise ValueError("bite_evidence must be food or legacy_dish")
+    classes = DISH_CLASSES if evidence == "legacy_dish" else {"food"}
     detector = BiteDetector(min_gap_s=float(params.get("min_bite_gap_s") or 1.5))
     detector.set_mouth((0.0, 0.0, 0.0, 0.0))  # replaced once the frame size is known
 
     out_dir = pipeline_dir(session.root)
     annotated_dir = out_dir / "annotated"
-    if annotate and annotated_dir.exists():
-        shutil.rmtree(annotated_dir, ignore_errors=True)
     if annotate:
         annotated_dir.mkdir(parents=True, exist_ok=True)
 
@@ -358,20 +364,19 @@ def analyze_session(
     frames_total = len(frames)
     hands_seen = 0
     food_frames = 0
-    cancelled = False
     failures = 0
     t0_ms: int | None = None
     running_max_area = 0.0
 
     for index, (_, frame_row) in enumerate(frames.iterrows()):
         if should_stop():
-            cancelled = True
-            break
+            raise RuntimeError("vision cancelled")
         if index % 5 == 0:
             progress(2.0 + 96.0 * index / max(frames_total, 1), f"frame {index + 1}/{frames_total}")
 
         jpeg_path = session.root / "frames" / str(frame_row["file"])
         if not jpeg_path.exists():
+            failures += 1
             continue
         data = np.fromfile(jpeg_path, dtype=np.uint8)
         frame = _decode(data)
@@ -395,10 +400,10 @@ def analyze_session(
                     strict=True,
                 ):
                     name = str(model.names[int(cls)])
-                    if name in DISH_CLASSES:
+                    if name in classes:
                         foods.append((name, float(score), tuple(float(v) for v in box)))
-            except Exception:
-                failures += 1
+            except Exception as exc:
+                raise RuntimeError(f"YOLO failed on frame {index}: {exc}") from exc
         if foods:
             food_frames += 1
 
@@ -414,8 +419,8 @@ def analyze_session(
                     points = [(_clamp01(p.x) * width, _clamp01(p.y) * height) for p in landmarks]
                     detected_hands.append({"box": _hand_box(landmarks, width, height), "points": points})
                 hands_seen += len(detected_hands)
-            except Exception:
-                failures += 1
+            except Exception as exc:
+                raise RuntimeError(f"hand tracking failed on frame {index}: {exc}") from exc
 
         food_boxes = [box for _name, _score, box in foods]
         frame_area = max((_area(box) for box in food_boxes), default=0.0)
@@ -444,9 +449,14 @@ def analyze_session(
             target = annotated_dir / f"{jpeg_path.stem}.jpg"
             import cv2
 
-            cv2.imwrite(str(target), vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+            if not cv2.imwrite(str(target), vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82]):
+                raise OSError(f"cannot save annotation for frame {index}")
             annotated.append(str(target))
 
+    if should_stop():
+        raise RuntimeError("vision cancelled")
+    if not rows:
+        raise ValueError("no readable camera frames")
     progress(98.0, "writing outputs")
 
     # Plate progress: food box area relative to the largest area seen in this session.
@@ -462,7 +472,8 @@ def analyze_session(
 
     summary = {
         "session": session.id,
-        "available": model is not None or hands_engine is not None,
+        "available": True,
+        "bite_evidence": evidence,
         "yolo": model is not None,
         "hands": hands_engine is not None,
         "notes": [note for note in (yolo_error, hands_error) if note] + log_lines,
@@ -483,7 +494,7 @@ def analyze_session(
         "mouth_zone": mouth_zone,
         "conf": conf,
         "failures": failures,
-        "cancelled": cancelled,
+        "cancelled": False,
         "annotated": annotated,
         "detections_csv": str(detections_csv),
     }

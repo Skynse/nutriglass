@@ -90,6 +90,9 @@ pub struct SessionManifest {
     pub duration_s: f32,
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// Lower bound excluding pre-recording ring-buffer history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_start_device_ms: Option<u64>,
 }
 
 impl SessionManifest {
@@ -111,11 +114,12 @@ impl SessionManifest {
             frames: 0,
             duration_s: 0.0,
             finished_at: None,
+            recording_start_device_ms: None,
         }
     }
 }
 
-/// An open session writer. Appends rows as data arrives and finalises the manifest on drop.
+/// An open session writer. Appends rows as data arrives and finalises the manifest on explicit success.
 pub struct SessionWriter {
     pub root: PathBuf,
     manifest: SessionManifest,
@@ -131,9 +135,14 @@ impl SessionWriter {
     /// Creates the session directory and CSV headers under `sessions/`.
     pub fn create(base: &Path, mut manifest: SessionManifest) -> Result<Self, CoreError> {
         let root = base.join(&manifest.id);
-        fs::create_dir_all(root.join("frames"))?;
+        // Never truncate an earlier recording with the same second-resolution ID.
+        fs::create_dir_all(base)?;
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("frames"))?;
         fs::create_dir_all(root.join("pipeline"))?;
         manifest.started_at = rfc3339(SystemTime::now());
+        manifest.finished_at = None;
+        manifest.recording_start_device_ms = None;
         let sensor = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -174,6 +183,10 @@ impl SessionWriter {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn set_recording_start(&mut self, start_ms: u64) {
+        self.manifest.recording_start_device_ms = Some(start_ms);
     }
 
     pub fn append_sample(&mut self, s: &SensorSample) -> Result<(), CoreError> {
@@ -225,10 +238,9 @@ impl SessionWriter {
     }
 
     fn write_manifest(&self) -> Result<(), CoreError> {
-        fs::write(
-            self.root.join("session.json"),
-            serde_json::to_vec_pretty(&self.manifest)?,
-        )?;
+        let tmp = self.root.join("session.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&self.manifest)?)?;
+        fs::rename(tmp, self.root.join("session.json"))?;
         Ok(())
     }
 
@@ -237,6 +249,9 @@ impl SessionWriter {
         self.sensor.flush()?;
         self.events.flush()?;
         self.frames.flush()?;
+        if self.rows == 0 || self.frames_written == 0 {
+            return Err(std::io::Error::other("incomplete recording: missing sensor or camera data").into());
+        }
         self.manifest.samples = self.rows;
         self.manifest.frames = self.frames_written;
         self.manifest.duration_s = (now_ms().saturating_sub(self.started_ms)) as f32 / 1000.0;
@@ -246,11 +261,7 @@ impl SessionWriter {
     }
 }
 
-impl Drop for SessionWriter {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
+// An interrupted writer leaves finished_at unset. Only finish() commits a recording.
 
 /// An operator annotation made during a recording, stored in `markers.csv`.
 ///
@@ -557,6 +568,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn unfinished_session_is_not_committed_or_reused() {
+        let base = std::env::temp_dir().join(format!("ng-recording-{}-{}", std::process::id(), now_ms()));
+        let manifest = SessionManifest::new("device", String::new());
+        let root = base.join(&manifest.id);
+        let mut writer = SessionWriter::create(&base, manifest.clone()).unwrap();
+        writer.append_sample(&SensorSample::default()).unwrap();
+        assert!(writer.finish().is_err());
+        drop(writer);
+        let before = fs::read(root.join("sensor.csv")).unwrap();
+        assert!(SessionWriter::create(&base, manifest).is_err());
+        assert_eq!(before, fs::read(root.join("sensor.csv")).unwrap());
+        let saved: SessionManifest = serde_json::from_slice(&fs::read(root.join("session.json")).unwrap()).unwrap();
+        assert!(saved.finished_at.is_none());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn percent_roundtrip() {

@@ -37,7 +37,7 @@ tolerated, but names must match exactly.
 
 One JPEG (`Content-Type: image/jpeg`), VGA, quality 12. Headers:
 
-- `X-Esp-Ms: <uint64>` — device uptime in ms when the frame was taken
+- `X-Esp-Ms: <uint64>` — device uptime in ms after retrieving the frame, not calibrated exposure time
 - `X-Seq: <uint64>` — monotonically increasing frame counter
 
 `ng-net` parses both headers by exact (case-insensitive) name.
@@ -194,3 +194,35 @@ sidecar, or the model weights are missing: show the error in the panel/Console, 
 - Pipeline: run `pipeline.run` and show per-step results.
 - Console: every sidecar log/progress/error line, with a clear button and a copy-friendly selectable
   text area.
+
+## Recording and analysis integrity
+
+A new device session records `recording_start_device_ms` from the start status
+poll. Rows older than that boundary are excluded from the recording. Raw
+`chews` remains the boot counter. Reports use increments after the initial
+sample. Older device recordings use the last sample before the first frame
+when possible to reduce the effect of ring-buffer history. An unfinished
+device manifest has no `finished_at` and must be inspected before analysis.
+Writer errors and observed clock resets stop recording without a success event.
+
+The signal summary reports all motion peaks in `peaks_total` and only peaks
+inside firmware chewing bouts in `chew_peaks`. The cadence and interval
+statistics use pairs from the same uninterrupted bout. Without such a pair,
+`chewing_rate_cpm` and interval statistics are null. `chew_intervals` counts
+the pairs. `sensor_gaps` counts breaks in sequence or gaps longer than three
+median sample periods. Filtering and feature windows restart at each break.
+These offline peaks are separate from the cumulative firmware chew counter.
+
+A failed or cancelled pipeline returns a sidecar error and stops downstream
+stages. Before rerunning vision, fusion or behavior the affected derived files
+are moved under `pipeline/.previous-*/` for recovery. These folders may include
+annotated images and are subject to the recording's retention policy.
+
+Vision requires both models. Set `bite_evidence` to `food` (default) or
+`legacy_dish` to reproduce the broader rule. The provisional default fusion
+`min_coverage` is 0.80 of the full two-sided window. Use the per-row
+`status` (confirmed, rejected, insufficient_data), `coverage`, and `jaw_mean`.
+Legacy `rejected` includes missing evidence. Use `rejected_scored` for scored
+negatives. A zero-candidate fusion CSV has a header and no data rows.
+`duration_source` identifies confirmed_bite_span, chewing_bout_span or
+unavailable. Only two or more confirmed bites produce `confirmed_bite_span_s`.

@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .sessions import load_session, pipeline_dir, project_root, relative_seconds
+from .sessions import archive_results, load_session, pipeline_dir, project_root, relative_seconds, session_chews
 
 # Matplotlib wants a writable config dir; ~/.config may be read-only in sandboxes.
 _MPL_CACHE = project_root() / ".cache" / "matplotlib"
@@ -81,10 +81,7 @@ def _runs(flags: np.ndarray, t: np.ndarray) -> list[tuple[float, float]]:
 def _load_optional(path: Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
-    try:
-        return pd.read_csv(path)
-    except Exception:
-        return pd.DataFrame()
+    return pd.read_csv(path)
 
 
 def compute_metrics(session) -> dict:
@@ -98,11 +95,12 @@ def compute_metrics(session) -> dict:
 
     t = relative_seconds(sensor["device_ms"]).to_numpy(dtype=float)
     dt = np.diff(t)
-    rate_hz = 1.0 / float(np.median(dt)) if len(dt) else float(sensor.get("sensor_hz", [50.0]).iloc[0])
+    rate_hz = 1.0 / float(np.median(dt)) if len(dt) else float(session.manifest.get("sensor_rate_hz") or 50.0)
     envelope = sensor["envelope"].to_numpy(dtype=float) if "envelope" in sensor else np.zeros_like(t)
     chewing = sensor["chewing"].to_numpy(dtype=int) if "chewing" in sensor else np.zeros(len(t), int)
     rate_series = sensor["rate_cpm"].to_numpy(dtype=float) if "rate_cpm" in sensor else np.zeros_like(t)
-    chews_total = int(sensor["chews"].max()) if "chews" in sensor else int(np.sum(np.diff(chewing, prepend=0) > 0))
+    counts = session_chews(session) if "chews" in sensor else None
+    chews_total = int(counts.iloc[-1]) if counts is not None else None
 
     bouts = _runs(chewing.astype(bool), t)
     bout_lengths = np.array([end - start for start, end in bouts], dtype=float)
@@ -119,9 +117,12 @@ def compute_metrics(session) -> dict:
     camera_times = fusion["t"].to_numpy(dtype=float) if not fusion.empty else np.zeros(0)
     intervals = np.diff(bite_times) if len(bite_times) > 1 else np.zeros(0)
 
+    duration_source = "unavailable"
     if len(bite_times) > 1:
+        duration_source = "confirmed_bite_span"
         meal_start, meal_end = float(bite_times[0]), float(bite_times[-1])
     elif bouts:
+        duration_source = "chewing_bout_span"
         meal_start, meal_end = bouts[0][0], bouts[-1][1]
     else:
         meal_start, meal_end = None, None
@@ -156,7 +157,7 @@ def compute_metrics(session) -> dict:
         "bites_camera": bites_camera,
         "bites_fused": bites_fused,
         "bite_rate_per_min": round(bites_fused / meal_duration * 60.0, 1)
-        if meal_duration and meal_duration > 0
+        if len(bite_times) > 1 and meal_duration and meal_duration > 0
         else None,
         "bite_interval_mean_s": round(float(intervals.mean()), 2) if len(intervals) else None,
         "bite_interval_std_s": round(float(intervals.std()), 2) if len(intervals) > 1 else None,
@@ -164,11 +165,14 @@ def compute_metrics(session) -> dict:
         "meal_start_s": round(meal_start, 2) if meal_start is not None else None,
         "meal_end_s": round(meal_end, 2) if meal_end is not None else None,
         "meal_duration_s": meal_duration,
+        "duration_source": duration_source,
+        "confirmed_bite_span_s": meal_duration if len(bite_times) > 1 else None,
+        "chewing_bout_span_s": round(bouts[-1][1] - bouts[0][0], 2) if bouts else None,
         "plate": plate,
         "quality": {
             "sensor": bool(len(sensor) > 10),
             "vision": bool(not detections.empty),
-            "fusion": bool(not fusion.empty),
+            "fusion": "confirmed" in fusion,
             "camera_bites": bites_camera,
             "confirmed": bites_fused,
         },
@@ -179,7 +183,7 @@ def compute_metrics(session) -> dict:
         "envelope": envelope,
         "chewing": chewing,
         "rate_series": rate_series,
-        "chews_series": sensor["chews"].to_numpy(dtype=float) if "chews" in sensor else np.zeros_like(t),
+        "chews_series": counts.to_numpy(dtype=float) if counts is not None else np.zeros_like(t),
         "bout_lengths": bout_lengths,
         "bouts": bouts,
         "bite_times": bite_times,
@@ -297,6 +301,7 @@ def analyze_session(
 
     session = load_session(path)
     out_dir = pipeline_dir(session.root)
+    archive_results(session.root, "behavior")
     progress(10.0, "computing metrics")
     data = compute_metrics(session)
     if should_stop():

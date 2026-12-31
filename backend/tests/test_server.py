@@ -80,6 +80,9 @@ class Sidecar:
         finally:
             self.proc.kill()
             self.proc.wait(timeout=10)
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    pipe.close()
 
 
 @pytest.fixture

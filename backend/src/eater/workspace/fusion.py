@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .sessions import load_session, pipeline_dir, relative_seconds
+from .sessions import archive_results, load_session, pipeline_dir, relative_seconds
 
 
 @dataclass
@@ -89,12 +89,22 @@ def analyze_session(
 
     session = load_session(path)
     out_dir = pipeline_dir(session.root)
+    archive_results(session.root, "fusion")
+    vision_summary = out_dir / "vision_summary.json"
+    if vision_summary.exists():
+        flags = json.loads(vision_summary.read_text())
+        if flags.get("cancelled") or not (flags.get("yolo") and flags.get("hands")):
+            raise ValueError("vision analysis was cancelled or missing a required model")
     detections_path = out_dir / "detections.csv"
     if not detections_path.exists():
         raise ValueError("vision analysis has not run for this session (pipeline/detections.csv missing)")
 
     window_s = float(params.get("window_s") or 1.0)
-    accept = float(params.get("accept") or 0.35)
+    accept = float(params.get("accept", 0.35))
+    min_coverage = float(params.get("min_coverage", 0.8))
+    hz = float(session.manifest.get("sensor_rate_hz") or 50)
+    if not (0 < min_coverage <= 1 and 0 <= accept <= 1 and window_s > 0 and 0 < hz < float("inf")):
+        raise ValueError("invalid fusion parameters or sampling rate")
     bin_s = float(params.get("bin_s") or 0.25)
 
     progress(5.0, "loading sensor and detections")
@@ -102,8 +112,8 @@ def analyze_session(
     detections = pd.read_csv(detections_path)
     if detections.empty:
         raise ValueError("vision produced no detections")
-    if "device_ms" not in detections:
-        raise ValueError("detections.csv has no device_ms column")
+    if "bite" not in detections or "device_ms" not in detections:
+        raise ValueError("detections.csv requires bite and device_ms columns")
 
     # Vision time is relative to the first analysed frame; convert to the sensor's timeline.
     detections["t_sensor"] = (detections["device_ms"].astype("float64") - jaw.t0_ms) / 1000.0
@@ -115,16 +125,25 @@ def analyze_session(
     rows = []
     for index, (_, candidate) in enumerate(candidates.iterrows()):
         if should_stop():
-            break
+            raise RuntimeError("fusion cancelled")
         if index % 10 == 0:
             progress(10.0 + 80.0 * index / max(len(candidates), 1), f"bite {index + 1}/{len(candidates)}")
         t = float(candidate["t_sensor"])
-        inside = sensor_start - 0.5 <= t <= sensor_end + 0.5
+        inside = sensor_start <= t <= sensor_end
+        # Each observation contributes at most one nominal sampling period. A
+        # lone sample or a cluster cannot stand in for a missing window.
+        lo, hi = np.searchsorted(jaw.t, [t - window_s, t + window_s])
+        times = jaw.t[lo:hi]
+        coverage = 0.0
+        if len(times) >= 2:
+            widths = np.diff(times, append=t + window_s)
+            coverage = float(np.minimum(widths, 1 / hz).sum()) / (2 * window_s)
+        sufficient = inside and coverage + 1e-9 >= min_coverage
         before = _window_mean(jaw.t, jaw.jaw, t - window_s, t)
         after = _window_mean(jaw.t, jaw.jaw, t, t + window_s)
         chewing_fraction = _window_mean(jaw.t, jaw.chewing.astype(float), t - window_s, t + window_s)
-        peak = _window_mean(jaw.t, jaw.jaw, t - window_s, t + window_s)
-        confirmed = bool(inside and (chewing_fraction >= accept or peak >= accept))
+        jaw_mean = _window_mean(jaw.t, jaw.jaw, t - window_s, t + window_s)
+        confirmed = bool(sufficient and (chewing_fraction >= accept or jaw_mean >= accept))
         rows.append(
             {
                 "t": round(t, 3),
@@ -132,7 +151,9 @@ def analyze_session(
                 "score": round(float(candidate.get("score", 0.0) or 0.0), 3),
                 "jaw_before": round(before, 3),
                 "jaw_after": round(after, 3),
-                "jaw_peak": round(peak, 3),
+                "jaw_mean": round(jaw_mean, 3),
+                "coverage": round(coverage, 4),
+                "status": "confirmed" if confirmed else "rejected" if sufficient else "insufficient_data",
                 "chewing_fraction": round(chewing_fraction, 3),
                 "confirmed": int(confirmed),
                 "inside_sensor": int(inside),
@@ -140,7 +161,12 @@ def analyze_session(
         )
 
     progress(92.0, "summarising")
-    fusion = pd.DataFrame(rows)
+    if should_stop():
+        raise RuntimeError("fusion cancelled")
+    fusion = pd.DataFrame(rows, columns=[
+        "t", "device_ms", "score", "jaw_before", "jaw_after", "jaw_mean", "coverage", "status",
+        "chewing_fraction", "confirmed", "inside_sensor",
+    ])
     fusion_csv = out_dir / "fusion.csv"
     if not fusion.empty:
         fusion = fusion.sort_values("t").reset_index(drop=True)
@@ -170,7 +196,12 @@ def analyze_session(
     around = float(np.mean([row["chewing_fraction"] for row in rows])) if rows else 0.0
     unconfirmed_times = [row["t"] for row in rows if not row["confirmed"]]
 
+    insufficient = sum(row["status"] == "insufficient_data" for row in rows)
     summary = {
+        "min_coverage": min_coverage,
+        "insufficient_data": insufficient,
+        "rejected_scored": bites_camera - confirmed - insufficient,
+        "confirmed_bite_span_s": fused_duration if confirmed > 1 else None,
         "session": session.id,
         "window_s": window_s,
         "accept": accept,
